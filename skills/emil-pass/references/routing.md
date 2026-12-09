@@ -53,6 +53,8 @@ Replace the lowest-value default with one of these when the surface calls for it
 | several elements entering or changing together | `choreograph` |
 | drag, swipe, fling, or dismissible sheet | `gestures` |
 | layouts that may break on long names, empty lists, huge counts, other scripts | `break-ui` (findings only; its demo-data toggle is not a fix to ship) |
+| anything that opens and closes and can be toggled mid-motion (web) | `interrupt-ui` |
+| content that loads late or changes size after a click (web) | `fix-layout-shift` |
 
 For Expo jank, stay with `animate-expo`: property and thread choice are its steps 4 and 6.
 
