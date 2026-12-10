@@ -1,0 +1,1668 @@
+#!/usr/bin/env python3
+"""bf-assist: keeps an agent on its plan and honest, in any project and any agent tool.
+
+It is one read-mostly tool. It reads GitHub (gh), git and the project's plan files. It writes only
+inside the project's assist folder (cache, logs it owns). It never pushes, merges, reruns or kills.
+
+  bf-assist status [--flags] [--max-age SEC] [--json]   what needs attention, then the detail
+  bf-assist brief                                        the short version a hook injects
+  bf-assist eta add <due-UTC> <scope...>                 log an ETA (e.g. 2026-12-11T05:30Z "build 72")
+  bf-assist ask list | ask done <n> <how>                owner requests captured by the prompt hook
+  bf-assist ack rerun <run-id> <cause and what changed>  required before the gate lets a rerun through
+  bf-assist ack merge <pr> <why it is safe>              required to merge past an open flag
+  bf-assist handoff                                      write handoff.md for a fresh session
+  bf-assist fleet                                        one line per registered project
+  bf-assist memory-lint [DIR]                            size, duplicates and stale rules in a memory folder
+  bf-assist hook <session-start|prompt|pre-tool|post-tool|stop|pre-compact>   (reads hook JSON on stdin)
+
+Project lookup: --project NAME, or the registry entry whose "match" path contains the working
+directory (a hook uses the tool call's own "workdir" when its JSON has one, else its "cwd"). An
+entry with no "match" is matched by its "repos" paths. A folder the registry does not cover is not
+a project: hooks do nothing there, and commands ask for --project. Registry: $BF_ASSIST_REGISTRY,
+else ~/.config/borrowedfire/assist.json.
+
+Everything in the assist folder is private (folder 700, files 600) and written whole (temp file,
+then rename). A hook never fails the agent's turn: any internal error exits 0 with one stderr line.
+"""
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True  # importing the secret guard's patterns must not write into its folder
+
+HOME = os.path.expanduser("~")
+NOW = dt.datetime.now(dt.timezone.utc)
+ENV = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GH_PROMPT_DISABLED="1", NO_COLOR="1")
+FRESH = 600  # seconds a status stays good for a gate
+DEFAULT_CAUSES = [  # generic GitHub Actions causes; a project adds its own in "ci_causes"
+    {"name": "JOB CAP", "pattern": r"exceeded the maximum execution time of (\S+)", "where": "annotation",
+     "advice": "do NOT just rerun: find why the job ran past its time limit first"},
+    {"name": "superseded", "pattern": r"higher priority|Canceling since", "where": "annotation",
+     "advice": "a newer push replaced it: check the newer run"},
+    {"name": "cancelled by hand", "pattern": r"canceled by|cancelled by", "where": "annotation",
+     "advice": "someone cancelled it: rerun only if it is still wanted"},
+    {"name": "RUNNER LOST", "pattern": r"lost communication with the server|runner has received a shutdown signal|self-hosted runner lost",
+     "where": "annotation", "advice": "infra: check the runner is up, then rerun once"},
+]
+# An ETA is a completion time promised to the owner ("done by 6 PM", "ETA 2 hours", "will be merged in
+# 3 hours"). How long a past or current run took or takes is not one.
+CLOCK = (r"(?:\d{1,2}(?::\d\d)?\s?(?:a\.?m\.?|p\.?m\.?)(?![a-z])|\d{1,2}:\d\d\b|noon\b|midnight\b|tonight\b|tomorrow\b|"
+         r"end of (?:the )?day\b|EOD\b|this (?:morning|afternoon|evening)\b|(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs)?|Fri|Sat(?:ur)?|Sun)(?:day)?\b)")
+SPAN = r"(?:about |around |roughly |under |~ ?)?\d+(?:\.\d+)? ?(?:(?:to|-|–) ?\d+(?:\.\d+)? ?)?(?:min(?:ute)?s?|hours?|hrs?|days?)\b"
+ETA_WORD = re.compile(r"\bETA\b[^\n]{0,60}?(?:%s|%s)" % (CLOCK, SPAN), re.I)
+BY_TIME = re.compile(r"\b(?:by|before|no later than)\s+(?:about |around |roughly )?%s" % CLOCK, re.I)
+IN_SPAN = re.compile(r"\b(?:in|within)\s+%s" % SPAN, re.I)
+FORWARD = re.compile(r"\b(?:will|should|expect\w*|going to|aim\w*|plan(?:ning)? to|target\w*|\w+['’]ll)\b", re.I)
+FINISH = re.compile(r"\b(?:done|ready|finish\w*|complet\w*|merged?|ship\w*|land\w*|live|out|deliver\w*|wrap\w*|in testflight|"
+                    r"have (?:it|this|that|them|everything|the|build)|to you)\b", re.I)
+FINISHED_STATE = re.compile(r"\b(?:done|ready|live|out|complete|in testflight)\b", re.I)
+PAST = re.compile(r"\b(?:took|ran for|(?:has|have|had) been|was|were|went|did|ago|so far|elapsed|earlier|yesterday|"
+                  r"last (?:run|night|time|attempt))\b", re.I)
+RUNNISH = re.compile(r"\b(?:runs?|reruns?|CI|jobs?|checks?|tests?|suite|workflow|attempt|upload|processing)\b", re.I)
+
+# What a secret looks like. The Borrowed Fire secret guard's own list (REDACTIONS in secret_guard.py)
+# is used when it is installed; this copy of it (2026-12-09) covers a machine without the guard.
+SECRET_GUARD = os.environ.get("BF_SECRET_GUARD") or os.path.join(HOME, ".local/share/borrowedfire/guard/secret_guard.py")
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsbp_(?:oauth_|v0_)?[0-9a-f]{40}\b"),
+    re.compile(r"\bsb_secret_[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bops_[A-Za-z0-9_-]{40,}"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})"),
+    re.compile(r"\bsk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{32,}"),
+    re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?i)aws_secret_access_key\s*[=:]\s*[A-Za-z0-9/+=]{40}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@\"']+:[^\s@/\"']+@"),
+]
+# A secret said in words ("the password is ..."), which no token pattern can know.
+SECRET_TALK = re.compile(r"(?i)\b(?:pass(?:word|phrase|code)?|passwd|secret|token|api[ _-]?key|private[ _-]?key|credentials?|"
+                         r"recovery (?:code|key)|otp|pin)s?\b\s*(?:is|are|=|:)\s*\S{4,}")
+WITHHELD = "[not saved: this message looked like it held a secret. Read it in the conversation; never copy the secret.]"
+
+AGENT_BINARIES = ("claude", "codex", "grok", "gemini")
+NOTICE_TAGS = ("<task-notification", "<ci-monitor-event", "<scheduled-task", "<hook-", "<monitor-event")
+LOCAL_TAGS = ("<command-", "<local-command")
+
+
+# ---------------------------------------------------------------- small helpers
+
+def run(cmd, timeout=25, cwd=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=ENV, cwd=cwd)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def gh_json(args, default=None, timeout=25):
+    try:
+        return json.loads(run(["gh"] + args, timeout=timeout))
+    except Exception:
+        return default
+
+
+def when(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def mins(a, b):
+    return int((b - a).total_seconds() // 60)
+
+
+def short(s, n):
+    s = " ".join((s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def expand(p):
+    return os.path.realpath(os.path.expanduser(p)) if p else p
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except Exception:
+        return default
+
+
+def ensure_dir(d, private=True):
+    """Make a folder. An assist folder (and its .cache) is for this user only."""
+    if private and os.path.basename(d) == ".cache":
+        ensure_dir(os.path.dirname(d))
+    os.makedirs(d, mode=0o700 if private else 0o777, exist_ok=True)
+    if private:
+        try:
+            if os.stat(d).st_mode & 0o077:
+                os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def append(path, line, private=True):
+    """Add one line in a single write, so two writers never interleave. Private files are mode 600."""
+    ensure_dir(os.path.dirname(path), private)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600 if private else 0o644)
+    try:
+        if private and os.fstat(fd).st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+        os.write(fd, (line.rstrip("\n") + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def write_atomic(path, text, private=True):
+    """Write a whole file: a reader sees the old one or the new one, never half of either."""
+    ensure_dir(os.path.dirname(path), private)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o644)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def as_list(v):
+    return [v] if isinstance(v, str) else [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def looks_secret(text):
+    """True when a prompt should not be stored: a known token shape, or a secret said in words."""
+    patterns = list(SECRET_PATTERNS)
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bf_secret_guard", SECRET_GUARD)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        patterns += [p for _, p in guard.REDACTIONS]
+    except Exception:
+        pass  # no guard on this machine: the copy above still applies
+    return bool(SECRET_TALK.search(text)) or any(p.search(text) for p in patterns)
+
+
+def owner_time(t, cfg):
+    try:
+        from zoneinfo import ZoneInfo
+        zs = cfg.get("owner_timezones") or ["America/New_York"]
+        return " / ".join(t.astimezone(ZoneInfo(z)).strftime("%a %-I:%M %p %Z") for z in zs)
+    except Exception:
+        return t.strftime("%a %H:%MZ")
+
+
+# ---------------------------------------------------------------- which project
+
+def registry():
+    """(path, projects, problem). A registry that is missing, unreadable or the wrong shape gives no projects."""
+    path = os.environ.get("BF_ASSIST_REGISTRY") or os.path.join(HOME, ".config/borrowedfire/assist.json")
+    try:
+        with open(path) as f:
+            reg = json.load(f)
+    except FileNotFoundError:
+        return path, {}, "does not exist"
+    except Exception as e:
+        return path, {}, "cannot be read as JSON (%s)" % type(e).__name__
+    projects = reg.get("projects") if isinstance(reg, dict) else None
+    if not isinstance(projects, dict):
+        return path, {}, 'has no "projects" object'
+    good = {k: v for k, v in projects.items() if isinstance(v, dict)}
+    return path, good, None if len(good) == len(projects) else "has project entries that are not objects"
+
+
+def load_project(name=None, cwd=None):
+    """The registry entry named, or the one whose "match" paths hold cwd. None when there is none."""
+    cwd = expand(cwd or os.getcwd())
+    reg_path, projects, problem = registry()
+    cfg, key = None, None
+    if name:
+        cfg, key = projects.get(name), name
+        if cfg is None:
+            sys.exit("bf-assist: no project '%s' in %s%s" % (name, reg_path, (" (it %s)" % problem) if problem else ""))
+    else:
+        best = -1
+        for k, c in projects.items():
+            for m in as_list(c.get("match")) or as_list(c.get("repos")):
+                m = expand(m)
+                if (cwd == m or cwd.startswith(m + "/")) and len(m) > best:
+                    cfg, key, best = c, k, len(m)
+    if cfg is None:
+        return None
+    cfg = dict(cfg)
+    cfg["name"] = key
+    cfg["state"] = expand(cfg.get("state") or os.path.join(HOME, ".local/share", key, "assist"))
+    cfg["plan"] = expand(cfg.get("plan") or os.path.join(cfg["state"], "plan.md"))
+    cfg["eta_log"] = expand(cfg.get("eta_log") or os.path.join(cfg["state"], "eta-log.md"))
+    cfg["repos"] = [expand(r) for r in as_list(cfg.get("repos"))]
+    cfg["prefixes"] = {expand(k): v for k, v in (cfg.get("prefixes") if isinstance(cfg.get("prefixes"), dict) else {}).items()}
+    cfg["rerun_commands"] = [os.path.basename(x) for x in as_list(cfg.get("rerun_commands"))]
+    cfg["_registry"] = reg_path
+    return cfg
+
+
+def slug_text(owner_repo):
+    """owner/repo from what gh accepts for a repo: owner/repo, host/owner/repo or a URL."""
+    m = re.search(r"(?:^|[:/])([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", owner_repo or "")
+    return ("%s/%s" % m.groups()).lower() if m else None
+
+
+def slug_of(path):
+    url = run(["git", "-C", path, "remote", "get-url", "origin"]).strip()
+    m = re.search(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?$", url)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+# ---------------------------------------------------------------- GitHub
+
+THREADS = "reviewThreads(first:100,after:$threads){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{author{login}}}}}"
+PR_QUERY = """
+query($owner:String!,$name:String!,$after:String,$threads:String){repository(owner:$owner,name:$name){
+ pullRequests(states:OPEN,first:50,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{
+  number title headRefName headRefOid baseRefName mergeable isDraft updatedAt
+  commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+  %s
+ }}}}""" % THREADS
+THREAD_QUERY = """
+query($owner:String!,$name:String!,$number:Int!,$threads:String){repository(owner:$owner,name:$name){
+ pullRequest(number:$number){%s}}}""" % THREADS
+MAX_PAGES = 10  # of 50 open PRs, and of 100 review threads on one PR; past that the status says it is incomplete
+
+
+def graphql(query, owner, repo, **more):
+    """One page of a query's connection under the repository, as (nodes, next cursor or None). None when the read failed."""
+    args = ["api", "graphql", "-f", "owner=" + owner, "-f", "name=" + repo, "-f", "query=" + query]
+    for k, v in more.items():
+        if v is not None:
+            args += ["-F" if isinstance(v, int) else "-f", "%s=%s" % (k, v)]
+    try:
+        conn = gh_json(args)["data"]["repository"]
+        conn = conn["pullRequests"] if "pullRequests" in conn else conn["pullRequest"]["reviewThreads"]
+        info = conn["pageInfo"]
+        return list(conn["nodes"]), (info["endCursor"] if info["hasNextPage"] else None)
+    except Exception:
+        return None
+
+
+def open_prs(owner, repo):
+    """(nodes, complete) for the repo's open PRs, each with all its review threads: every page is followed.
+    complete is False when a page limit was hit or a later page could not be read, and a PR whose own
+    threads stopped short carries "threadsComplete": False. None when the first page could not be read."""
+    nodes, complete, after = [], True, None
+    for _ in range(MAX_PAGES):
+        got = graphql(PR_QUERY, owner, repo, after=after)
+        if got is None:
+            if not nodes:
+                return None
+            complete = False
+            break
+        nodes += got[0]
+        after = got[1]
+        if after is None:
+            break
+    else:
+        complete = False
+    for p in nodes:
+        info = p["reviewThreads"].get("pageInfo") or {}
+        cursor = info.get("endCursor") if info.get("hasNextPage") else None
+        for _ in range(MAX_PAGES - 1):
+            if cursor is None:
+                break
+            got = graphql(THREAD_QUERY, owner, repo, number=p["number"], threads=cursor)
+            if got is None:
+                break
+            p["reviewThreads"]["nodes"] += got[0]
+            cursor = got[1]
+        p["threadsComplete"] = cursor is None
+    return nodes, complete
+
+
+def gh_problem():
+    """Why a GitHub read failed, as far as this machine can tell. Asked only after one did."""
+    if not shutil.which("gh", path=ENV.get("PATH")):
+        return "gh is not installed or not on PATH"
+    try:
+        signed_in = subprocess.run(["gh", "auth", "status", "--hostname", "github.com"], capture_output=True, timeout=15, env=ENV).returncode == 0
+    except Exception:
+        signed_in = False
+    if not signed_in:
+        return "gh is not signed in (only the owner signs back in)"
+    return "GitHub did not answer (network, rate limit or no access to the repo)"
+
+
+def cached(cfg, name, make):
+    path = os.path.join(cfg["state"], ".cache", name)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        pass
+    val = make()
+    if val is not None:
+        write_atomic(path, json.dumps(val))
+    return val
+
+
+def attempt_jobs(cfg, owner, repo, run_id, attempt):
+    def make():
+        d = gh_json(["api", "repos/%s/%s/actions/runs/%s/attempts/%s/jobs" % (owner, repo, run_id, attempt)])
+        jobs = (d or {}).get("jobs")
+        if not jobs or any(j.get("status") != "completed" for j in jobs):
+            return None
+        return [{"id": j["id"], "name": j.get("name"), "conclusion": j["conclusion"],
+                 "started_at": j["started_at"], "completed_at": j["completed_at"]} for j in jobs]
+    return cached(cfg, "run-%s-%s-%s.json" % (repo, run_id, attempt), make)
+
+
+def classify(cfg, owner, repo, job):
+    """Why a finished job did not pass, from GitHub's own annotations (and the log for log rules)."""
+    causes = (cfg.get("ci_causes") or []) + DEFAULT_CAUSES
+
+    def make():
+        ann = gh_json(["api", "repos/%s/%s/check-runs/%s/annotations" % (owner, repo, job["id"])])
+        if not isinstance(ann, list):
+            return None
+        text = " | ".join(a.get("message", "") for a in ann if "Node.js" not in a.get("message", ""))
+        for c in causes:
+            if c.get("where", "annotation") == "annotation":
+                m = re.search(c["pattern"], text)
+                if m:
+                    return {"cause": c["name"], "detail": short(m.group(0), 90), "advice": c.get("advice", "")}
+        log_rules = [c for c in causes if c.get("where") == "log"]
+        path = "repos/%s/%s/actions/jobs/%s/logs" % (owner, repo, job["id"])
+        log = run(["gh", "api", "--allow-escape-sequences", path], timeout=40) or run(["gh", "api", path], timeout=40)
+        for c in log_rules:
+            m = re.search(c["pattern"], log)
+            if m:
+                return {"cause": c["name"], "detail": short(m.group(0), 90), "advice": c.get("advice", "")}
+        if job.get("conclusion") == "cancelled":
+            return {"cause": "cancelled", "detail": short(text, 80), "advice": "find out who or what cancelled it before rerunning"}
+        fails = re.findall(r"(?:Test Case '-\[\S+ (\w+)\]' failed|✘ Test \"?(\w+)|^\s*(?:FAIL|✕)\s+(\S+))", log, re.M)
+        names = sorted({a or b or c for a, b, c in fails})[:4]
+        return {"cause": "REAL FAILURE", "detail": ("tests: " + ", ".join(names)) if names else short(text, 90),
+                "advice": "read the failure and fix it; this is not infra"}
+    return cached(cfg, "job-%s-%s.json" % (repo, job["id"]), make) or {"cause": "unknown", "detail": "could not read the job", "advice": "open the run and read it"}
+
+
+# ---------------------------------------------------------------- plan, ETA, asks
+
+def plan_items(cfg):
+    """Rows and bullets under "## Ship" (or "## Plan"), each with the refs it carries:
+    #12, <prefix> #12, branch:name, done: how it was verified, owner: who has it."""
+    text = read(cfg["plan"], None)
+    if text is None:
+        return None
+    prefixes = {(cfg.get("prefixes") or {}).get(r, "") for r in cfg["repos"]} - {""}
+    pref_re = "|".join(re.escape(p) for p in sorted(prefixes)) or "(?!x)x"
+    items, on, group = [], False, ""
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            on = bool(re.match(r"## (ship|plan|now)\b", ln, re.I))
+            continue
+        if not on:
+            continue
+        if ln.startswith("### "):
+            group = ln[4:].split(".")[0].strip()
+            continue
+        if ln.startswith("|"):
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if not cells or set(cells[0]) <= set("-: ") or cells[0].lower() == "item":
+                continue
+            body = cells[0]
+        elif re.match(r"\s*- (\[.\] )?", ln) and ln.lstrip().startswith("- "):
+            body = re.sub(r"^- (\[.\] )?", "", ln.lstrip())
+            if ln.lstrip().startswith("- [x]") and "done:" not in body:
+                body += " done: checked off"
+        else:
+            continue
+        done = re.search(r"\bdone:\s*(.+)$", body)
+        refs = [((m.group(1) or ""), int(m.group(2))) for m in re.finditer(r"(?:\b(%s)\s*)?#(\d+)" % pref_re, body[:done.start()] if done else body)]
+        items.append({"group": group, "text": body, "refs": refs, "branches": re.findall(r"branch:([\w./-]+)", body),
+                      "done": done.group(1) if done else None, "owner": bool(re.search(r"\bowner:\s*\S", body))})
+    return items
+
+
+def eta_rows(cfg):
+    cur = []
+    for ln in read(cfg["eta_log"]).splitlines():
+        if ln.startswith("## "):
+            cur = []
+        m = re.match(r"- (\S+Z) \| due (\S+Z) \| (.*)", ln)
+        if m:
+            try:
+                cur.append((when(m.group(1)), when(m.group(2)), m.group(3)))
+            except Exception:
+                pass
+    return cur
+
+
+def asks(cfg):
+    rows = []
+    for ln in read(os.path.join(cfg["state"], "asks.jsonl")).splitlines():
+        try:
+            rows.append(json.loads(ln))
+        except Exception:
+            pass
+    done = {}
+    for ln in read(os.path.join(cfg["state"], "asks-done.log")).splitlines():
+        m = re.match(r"(\S+) \| (\d+) \| (.*)", ln)
+        if m:
+            done[int(m.group(2))] = m.group(3)
+    for i, r in enumerate(rows, 1):
+        r["n"], r["done"] = i, done.get(i)
+    return rows
+
+
+# ---------------------------------------------------------------- git
+
+def worktrees(path):
+    res, cur = [], {}
+    for ln in run(["git", "-C", path, "worktree", "list", "--porcelain"]).splitlines() + [""]:
+        if ln.startswith("worktree "):
+            cur = {"path": ln[9:]}
+        elif ln.startswith("branch "):
+            cur["branch"] = ln[7:].replace("refs/heads/", "")
+        elif not ln and cur:
+            res.append(cur)
+            cur = {}
+    return res
+
+
+# ---------------------------------------------------------------- status
+
+def status(cfg):
+    flags, out, data = [], [], {"prs": {}, "runs": {}, "repos": [], "no_pr_data": [], "incomplete": [], "gh": None, "generated": NOW.isoformat()}
+
+    def flag(kind, text):
+        flags.append((kind, text))
+
+    prefixes = cfg.get("prefixes") or {}
+    default_branch = cfg.get("default_branch", "main")
+    idle_hours = cfg.get("idle_hours", 24)
+    repos = []
+    for path in cfg["repos"]:
+        owner, repo = slug_of(path)
+        if not owner:
+            flag("GH", "%s has no GitHub origin; skipped" % path.replace(HOME, "~"))
+            continue
+        repos.append((path, owner, repo, prefixes.get(path, "")))
+
+    items = plan_items(cfg)
+    in_plan = {r for it in items or [] for r in it["refs"]}
+    plan_branches = {b for it in items or [] for b in it["branches"]}
+    plan_text = read(cfg["plan"])
+    ship_text = re.split(r"(?m)^## (?:Deferred|Later|Parked)\b", plan_text)[0]
+    parked_text = plan_text[len(ship_text):]
+    state_of, head_of, pr_lines, ci_lines, un_lines = {}, {}, [], [], []
+    total_open = 0
+
+    for path, owner, repo, prefix in repos:
+        tagf = lambda n, prefix=prefix: ("%s #%d" % (prefix, n)) if prefix else "#%d" % n
+        slug = ("%s/%s" % (owner, repo)).lower()
+        data["repos"].append(slug)
+        nodes, complete = open_prs(owner, repo) or (None, True)
+        if nodes is None:
+            data["gh"] = data["gh"] or gh_problem()
+            data["no_pr_data"].append(slug)
+            flag("GH", "NO PR DATA for %s/%s: %s. Its PRs, reviews and CI are missing below, and the merge gate cannot check them" % (owner, repo, data["gh"]))
+            nodes = []
+        if not complete:
+            data["incomplete"].append(slug)
+            flag("GH", "INCOMPLETE PR DATA for %s/%s: only its %d newest open PRs were read (a page limit was hit or a page failed). Older PRs are "
+                       "missing below, and the merge gate cannot check them" % (owner, repo, len(nodes)))
+        runs = gh_json(["run", "list", "--repo", "%s/%s" % (owner, repo), "--limit", "40", "--json",
+                        "databaseId,status,conclusion,headBranch,headSha,event,createdAt,updatedAt,startedAt,attempt,workflowName"])
+        if runs is None:
+            if slug not in data["no_pr_data"]:
+                flag("GH", "could not read CI runs for %s/%s: CI lines below are incomplete" % (owner, repo))
+            runs = []
+        by_sha = {}
+        for r in runs:
+            by_sha.setdefault(r["headSha"], []).append(r)
+        warn_min = cfg.get("ci_warn_minutes", 60)
+        total_open += len(nodes)
+        head_of[prefix] = {p["headRefName"]: p["number"] for p in nodes}
+
+        for p in sorted(nodes, key=lambda p: -p["number"]):
+            n, tag, bits, blockers = p["number"], tagf(p["number"]), [], []
+            if p["mergeable"] == "CONFLICTING":
+                bits.append("CONFLICTING")
+                blockers.append("conflicts")
+                flag("CONFLICT", "%s %s conflicts with %s: merge %s into it" % (tag, p["headRefName"], p["baseRefName"], p["baseRefName"]))
+            if p["baseRefName"] != default_branch:
+                bits.append("base=" + p["baseRefName"])
+            if p["isDraft"]:
+                bits.append("draft")
+            roll = (p["commits"]["nodes"][0]["commit"]["statusCheckRollup"] or {}).get("state") if p["commits"]["nodes"] else None
+            ci = (roll or "no checks").lower()
+            head_runs = by_sha.get(p["headRefOid"], [])
+            live = [r for r in head_runs if r["status"] != "completed"]
+            failed = [r for r in head_runs if r["status"] == "completed" and r["conclusion"] not in ("success", "skipped", "neutral")]
+            notes = []
+            for r in failed:  # every failed run on this head, whether or not another one is still running
+                jobs = attempt_jobs(cfg, owner, repo, r["databaseId"], r["attempt"]) or []
+                bad = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+                c = classify(cfg, owner, repo, bad[0]) if bad else {"cause": r["conclusion"], "detail": "", "advice": "open the run"}
+                same = 1
+                for a in range(r["attempt"] - 1, 0, -1):
+                    prev = [x for x in attempt_jobs(cfg, owner, repo, r["databaseId"], a) or [] if x["conclusion"] not in ("success", "skipped")]
+                    if not prev or classify(cfg, owner, repo, prev[0])["cause"] != c["cause"]:
+                        break
+                    same += 1
+                note = "%s%s: %s" % (c["cause"], (" (attempt %d)" % r["attempt"]) if r["attempt"] > 1 else "", c["detail"])
+                again = " [%d attempts in a row ended this way: STOP rerunning, fix the cause]" % same if same >= 2 else ""
+                flag("CI", "%s run %s %s%s. %s" % (tag, r["databaseId"], note, again, "" if again else c.get("advice", "")))
+                data["runs"][str(r["databaseId"])] = {"pr": tag, "cause": c["cause"], "same": same}
+                notes.append(note)
+                if "CI " + c["cause"] not in blockers:
+                    blockers.append("CI " + c["cause"])
+            if not failed and ci in ("failure", "error"):
+                flag("CI", "%s checks %s: open the run" % (tag, ci))
+                blockers.append("CI " + ci)
+                notes.append("checks " + ci)
+            if live:
+                r = live[0]
+                m = mins(when(r.get("startedAt") or r["createdAt"]), NOW)
+                notes.insert(0, "%s %d min%s" % (r["status"].replace("_", " "), m, (" (attempt %d)" % r["attempt"]) if r["attempt"] > 1 else ""))
+                if m >= warn_min:
+                    flag("CI", "%s has run or queued %d min (warn at %d): check it is not stuck or about to hit a time limit" % (tag, m, warn_min))
+                blockers.append("CI still running")
+            elif not failed and ci in ("pending", "expected") and p["mergeable"] != "CONFLICTING":
+                blockers.append("CI " + ci)
+            ci = "; ".join(notes) or ci
+            bits.append("ci=" + ci)
+            threads = [t for t in p["reviewThreads"]["nodes"] if not t["isResolved"]]
+            if threads:
+                who = sorted({((t["comments"]["nodes"] or [{}])[0].get("author") or {}).get("login") or "?" for t in threads})
+                bits.append("review: %d unresolved (%s)" % (len(threads), ", ".join(who)))
+                flag("REVIEW", "%s has %d unresolved review thread(s) from %s: fix, answer or defer each" % (tag, len(threads), ", ".join(who)))
+                blockers.append("%d unresolved review threads" % len(threads))
+            if not p.get("threadsComplete", True):
+                seen = len(p["reviewThreads"]["nodes"])
+                bits.append("review: only %d threads read" % seen)
+                flag("REVIEW", "%s has more than the %d review threads read: the rest are unchecked, so read them on GitHub" % (tag, seen))
+                blockers.append("review threads past the first %d unchecked" % seen)
+            idle = mins(when(p["updatedAt"]), NOW) // 60
+            if idle >= idle_hours:
+                bits.append("idle %d h" % idle)
+                flag("IDLE", "%s %s untouched for %d h: merge, close or defer it" % (tag, p["headRefName"], idle))
+            if items is not None and (prefix, n) not in in_plan and p["headRefName"] not in plan_branches:
+                bits.append("NOT IN PLAN")
+                flag("PLAN", "%s \"%s\" is open but not in the plan: add it or defer it (an ETA must count it)" % (tag, short(p["title"], 50)))
+            state_of[(prefix, n)] = "OPEN ci=" + ci.split(":")[0]
+            data["prs"]["%s#%d" % (slug, n)] = {"tag": tag, "blockers": blockers, "head": p["headRefOid"], "branch": p["headRefName"]}
+            pr_lines.append("  %-10s %-34s %s" % (tag, short(p["headRefName"], 34), "  ".join(bits)))
+
+        # default branch health
+        main_runs = [r for r in runs if r["headBranch"] == default_branch and r["event"] == "push" and r["status"] == "completed"]
+        if main_runs:
+            m = main_runs[0]
+            ci_lines.append("  %s/%s %s: last run %s (%s)" % (owner, repo, default_branch, m["conclusion"], when(m["updatedAt"]).strftime("%m-%d %H:%MZ")))
+            if m["conclusion"] == "failure":
+                flag("CI", "%s/%s: the last CI run on %s failed: check it before the next merge or release" % (owner, repo, default_branch))
+        day = [r for r in runs if when(r["updatedAt"]) > NOW - dt.timedelta(hours=24) and r["status"] == "completed"]
+        if day:
+            tally = {}
+            for r in day:
+                tally[r["conclusion"]] = tally.get(r["conclusion"], 0) + 1
+            extra = sum(r["attempt"] - 1 for r in day)
+            ci_lines.append("  %s/%s last 24 h: %s; %d rerun attempt(s)" % (owner, repo, ", ".join("%s ×%d" % kv for kv in sorted(tally.items(), key=lambda kv: -kv[1])), extra))
+            bad = sum(v for k, v in tally.items() if k not in ("success", "skipped"))
+            if len(day) >= 6 and bad * 2 >= len(day):
+                flag("CI", "%s/%s: %d of the last %d runs did not pass: that is a pattern. Find the shared cause before more pushes or reruns" % (owner, repo, bad, len(day)))
+
+        # unpushed work
+        quiet, parked = [], []
+        for w in worktrees(path):
+            b = w.get("branch")
+            if not b or b == default_branch:
+                continue
+            n_un = run(["git", "-C", w["path"], "rev-list", "--count", "HEAD", "--not", "--remotes"]).strip()
+            n_un = int(n_un) if n_un.isdigit() else 0
+            named = b in head_of[prefix] or b in ship_text
+            if not named and b in parked_text:
+                if n_un:
+                    parked.append("%s(%d)" % (b, n_un))
+                continue
+            if not named:
+                if n_un:
+                    quiet.append("%s(%d)" % (b, n_un))
+                continue
+            d = len([x for x in run(["git", "-C", w["path"], "status", "--porcelain", "--untracked-files=no"], timeout=40).splitlines() if x.strip()])
+            if n_un or d:
+                pr = tagf(head_of[prefix][b]) if b in head_of[prefix] else "no PR"
+                un_lines.append("  %-10s %-34s %d unpushed, %d uncommitted  (%s)" % (pr, short(b, 34), n_un, d, w["path"].replace(HOME, "~")))
+                if n_un:
+                    flag("UNPUSHED", "%s %s has %d local commit(s) on no remote" % (pr, b, n_un))
+        if parked:
+            un_lines.append("  %s: deferred in the plan, local only: %s" % (repo, short(", ".join(sorted(parked)), 300)))
+        if quiet:
+            un_lines.append("  %s: branches with local-only commits that no plan or PR names: %s" % (repo, short(", ".join(sorted(quiet)), 300)))
+
+    # plan items
+    plan_lines, counts = [], {"done": 0, "open": 0, "gap": 0}
+    if items is None:
+        flag("PLAN", "no plan file at %s: write one (template: docs/templates/plan.md in the Borrowed Fire source) before more work or any ETA" % cfg["plan"].replace(HOME, "~"))
+    for it in items or []:
+        states, gap = [], False
+        for prefix, n in it["refs"]:
+            tag = ("%s #%d" % (prefix, n)) if prefix else "#%d" % n
+            if (prefix, n) in state_of:
+                states.append("%s %s" % (tag, state_of[(prefix, n)]))
+            else:
+                hit = [(o, r) for p_, o, r, pf in repos if pf == prefix]
+                st = (gh_json(["pr", "view", str(n), "--repo", "%s/%s" % hit[0], "--json", "state"], {}) or {}).get("state", "NOT FOUND") if hit else "UNKNOWN REPO"
+                states.append("%s %s" % (tag, st))
+                gap = gap or st != "MERGED"
+        merged = any(s.endswith(" MERGED") for s in states)
+        for b in it["branches"]:
+            hit = [(pf, head_of[pf][b]) for pf in head_of if b in head_of[pf]]
+            if hit and hit[0] in it["refs"]:
+                pass  # the item already names the branch's PR
+            elif hit:
+                states.append("branch %s has a PR now (#%d): write the number in the plan" % (b, hit[0][1]))
+            elif not it["done"] and not merged:  # a finished item may keep the branch it was built on
+                states.append("branch %s: NO PR YET" % b)
+                gap = True
+        if it["done"]:
+            states.append("done: " + short(it["done"], 40))
+        if not it["refs"] and not it["branches"] and not it["done"]:
+            states.append("NO PR, NO BRANCH" + ("" if it["owner"] else ", NO OWNER"))
+            gap = gap or not it["owner"]
+        if gap:
+            counts["gap"] += 1
+            flag("PLAN", "%s\"%s\" -> %s" % ((it["group"] + ": ") if it["group"] else "", short(re.sub(r"\s*(branch:\S+|done:.*)$", "", it["text"]), 70),
+                                           "; ".join(s for s in states if "NO " in s or "NOT" in s or "CLOSED" in s)))
+        elif states and all("MERGED" in s or s.startswith("done") for s in states):
+            counts["done"] += 1
+        else:
+            counts["open"] += 1
+        plan_lines.append("  %-2s %-58s %s" % (it["group"], short(it["text"], 58), "; ".join(states)))
+
+    # ETA
+    eta_lines, etas = [], eta_rows(cfg)
+    if etas:
+        first, last = etas[0], etas[-1]
+        eta_lines.append("  first: %s, given %s  (%s)" % (owner_time(first[1], cfg), first[0].strftime("%m-%d %H:%MZ"), short(first[2], 60)))
+        if len(etas) > 1:
+            slip = (last[1] - first[1]).total_seconds() / 3600
+            eta_lines.append("  now:   %s, given %s  (%s)" % (owner_time(last[1], cfg), last[0].strftime("%m-%d %H:%MZ"), short(last[2], 60)))
+            eta_lines.append("  moved %+.1f h from the first ETA over %d change(s). Say that number whenever you give an ETA." % (slip, len(etas) - 1))
+        if NOW > last[1] and counts["open"] + counts["gap"] > 0:
+            flag("ETA", "the latest ETA (%s) has passed with work still open: tell the owner the new one and how far it moved from the first" % owner_time(last[1], cfg))
+    else:
+        eta_lines.append("  none logged. Before giving one: every plan item has a PR or an owner, then `bf-assist eta add`")
+
+    # owner asks
+    open_asks = [a for a in asks(cfg) if not a["done"]]
+    old = [a for a in open_asks if when(a["ts"]) < NOW - dt.timedelta(hours=cfg.get("ask_hours", 24))]
+    if old:  # numbers only: the text of a request never goes into a flag or a brief
+        flag("ASKS", "%d owner request(s) older than %d h are not marked done or in the plan (`bf-assist ask list`): oldest is no. %d" % (
+            len(old), cfg.get("ask_hours", 24), old[0]["n"]))
+
+    # session health
+    comp_all = [ln for ln in read(os.path.join(cfg["state"], "compactions.log")).splitlines() if ln[:17] >= (NOW - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%MZ")]
+    per = {}
+    for ln in comp_all:
+        k = ln.split(" | ")[-1]
+        per[k] = per.get(k, 0) + 1
+    comp = [0] * max(per.values()) if per else []  # the busiest single session
+    hand = os.path.join(cfg["state"], "handoff.md")
+    limit = cfg.get("compactions_per_day", 3)
+    if len(comp) > limit:
+        flag("SESSION", "one session compacted %d times in 24 h (limit %d): run `bf-assist handoff`, then ask the owner for a fresh session that starts from it" % (len(comp), limit))
+
+    for kind, what in (("IDLE", "untouched for more than %d h: merge, close or defer each" % idle_hours), ("UNPUSHED", "with local commits on no remote")):
+        many = [f for f in flags if f[0] == kind]
+        if len(many) > 6:
+            flags[:] = [f for f in flags if f[0] != kind]
+            flag(kind, "%d branches or PRs %s (see the detail below). Oldest: %s" % (len(many), what, short(many[-1][1], 90)))
+    rank = {"GH": 0, "PLAN": 1, "CI": 2, "CONFLICT": 3, "REVIEW": 4, "UNPUSHED": 5, "ETA": 6, "ASKS": 7, "SESSION": 8, "IDLE": 9}
+    flags.sort(key=lambda f: rank.get(f[0], 99))
+    out.append("STATUS %s  %s (%s)   plan: %s%s" % (cfg["name"], NOW.strftime("%Y-%m-%d %H:%MZ"), owner_time(NOW, cfg), cfg["plan"].replace(HOME, "~"),
+                                                  ("   ** NO PR DATA: %s **" % data["gh"]) if data["no_pr_data"] else "   ** INCOMPLETE PR DATA **" if data["incomplete"] else ""))
+    out.append("ATTENTION (%d)%s" % (len(flags), "" if flags else ": nothing"))
+    out += ["  ! %-8s %s" % f for f in flags]
+    only = list(out)
+    if items is not None:
+        out.append("PLAN (%d items: %d merged or done, %d open, %d with no PR or owner)" % (len(items), counts["done"], counts["open"], counts["gap"]))
+        out += plan_lines
+    out.append("OPEN PRS (%d)" % total_open)
+    out += pr_lines
+    out.append("CI")
+    out += ci_lines or ["  no runs found"]
+    out.append("UNPUSHED OR UNCOMMITTED")
+    out += un_lines or ["  nothing in the worktrees the plan or a PR names"]
+    out.append("ETA")
+    out += eta_lines
+    out.append("OWNER ASKS: %d open of %d captured" % (len(open_asks), len(asks(cfg))))
+    data.update(flags=flags, plan=counts if items is not None else None, open_asks=len(open_asks),
+                handoff_age_h=(time.time() - os.path.getmtime(hand)) / 3600 if os.path.exists(hand) else None)
+    return "\n".join(out) + "\n", "\n".join(only) + "\n", data
+
+
+def cache_paths(cfg):
+    c = os.path.join(cfg["state"], ".cache")
+    return os.path.join(c, "last-full.txt"), os.path.join(c, "last-flags.txt"), os.path.join(c, "last.json")
+
+
+def status_age(cfg):
+    p = cache_paths(cfg)[0]
+    return time.time() - os.path.getmtime(p) if os.path.exists(p) else None
+
+
+def do_status(cfg, flags_only=False, max_age=0, as_json=False):
+    full_p, flags_p, json_p = cache_paths(cfg)
+    age = status_age(cfg)
+    if not (max_age and age is not None and age < max_age):
+        ensure_dir(os.path.dirname(full_p))
+        asked = time.time()
+        fd = os.open(os.path.join(os.path.dirname(full_p), "status.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            while True:  # one status at a time per project; a second caller waits, then uses the first one's result
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() - asked > 180:
+                        break  # never hang: go on without the lock
+                    time.sleep(0.4)
+            if not (os.path.exists(full_p) and os.path.getmtime(full_p) >= asked):
+                full, only, data = status(cfg)
+                write_atomic(json_p, json.dumps(data))
+                write_atomic(flags_p, only)
+                write_atomic(full_p, full)  # last: its time is the status's age, so the others are already in place
+        finally:
+            os.close(fd)
+    if as_json:
+        return read(json_p)
+    return read(flags_p if flags_only else full_p)
+
+
+def last_json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def last_data(cfg):
+    return last_json(cache_paths(cfg)[2])
+
+
+def brief(cfg, max_lines=18):
+    """What a hook puts in front of the agent: short, from the cache, never the network."""
+    if not os.path.exists(cfg["plan"]):
+        return "[bf-assist] %s has no plan file (%s). Write one before more work or any ETA; `bf-assist status` shows what is open." % (
+            cfg["name"], cfg["plan"].replace(HOME, "~"))
+    age = status_age(cfg)
+    lines = ["[bf-assist] project %s. Plan: %s" % (cfg["name"], cfg["plan"].replace(HOME, "~"))]
+    if age is None:
+        lines.append("No status yet. Run `bf-assist status` before anything else in this turn.")
+    else:
+        body = read(cache_paths(cfg)[1]).splitlines()
+        lines.append("Status is %d min old%s." % (age // 60, " (stale: run `bf-assist status`)" if age > FRESH else ""))
+        lines += body[1:max_lines]
+        if len(body) > max_lines:
+            lines.append("  … %d more: `bf-assist status --flags`" % (len(body) - max_lines))
+    oa = [a for a in asks(cfg) if not a["done"]]
+    if oa:  # numbers and counts only: the text stays in the assist folder
+        nums = ", ".join(str(a["n"]) for a in oa[-8:])
+        lines.append("Open owner requests: %d (%sno. %s; oldest from %s). `bf-assist ask list` shows them." % (
+            len(oa), "latest " if len(oa) > 8 else "", nums, oa[0]["ts"][:16]))
+    hand = os.path.join(cfg["state"], "handoff.md")
+    if os.path.exists(hand):
+        lines.append("Handoff notes: %s (read after a compaction or in a new session)" % hand.replace(HOME, "~"))
+    lines.append("Rule of the loop: act on ATTENTION lines before reacting to the notice that started this turn.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- reading a shell command
+
+HEREDOC = re.compile(r"<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|(\\?)([\w.-]+))")  # tabs, 'delim', "delim", backslash, delim
+
+
+def heredoc_end(cmd, i, delim, tabs):
+    """Index after the heredoc body that starts at i: just past its delimiter line."""
+    n = len(cmd)
+    while i < n:
+        j = cmd.find("\n", i)
+        j = n if j < 0 else j
+        line, i = cmd[i:j], j + 1
+        if (line.lstrip("\t") if tabs else line) == delim:
+            break
+    return i
+
+
+def sub_end(cmd, i):
+    """Index of the ")" that closes the "$(" whose "(" is at i, or of the "`" that closes the one at i
+    (len(cmd) when it never closes). Quotes, escapes and heredoc bodies inside are stepped over."""
+    n, tick = len(cmd), cmd[i] == "`"
+    depth, j, docs = 0, i + 1 if tick else i, []
+    while j < n:
+        c = cmd[j]
+        if c == "\\":
+            j += 2
+            continue
+        if tick:
+            if c == "`":
+                return j
+        elif c == "\n" and docs:
+            j += 1
+            while docs:
+                j = heredoc_end(cmd, j, *docs.pop(0))
+            continue
+        elif cmd.startswith("<<", j) and not cmd.startswith("<<<", j) and HEREDOC.match(cmd, j):
+            m = HEREDOC.match(cmd, j)
+            docs.append((m.group(2) or m.group(3) or m.group(5) or "", bool(m.group(1))))
+            j = m.end()
+            continue
+        elif c == "'":
+            k = cmd.find("'", j + 1)
+            j = n if k < 0 else k
+        elif c == '"':
+            j += 1
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\":
+                    j += 1
+                elif cmd.startswith("$(", j):
+                    j = sub_end(cmd, j + 1)
+                elif cmd[j] == "`":
+                    j = sub_end(cmd, j)
+                j += 1
+        elif c == "`":
+            j = sub_end(cmd, j)
+        else:
+            depth += (c == "(") - (c == ")")
+            if depth == 0:
+                return j
+        j += 1
+    return n
+
+
+def shell_segments(cmd, written=None):
+    """The simple commands in a shell line, each a list of words. Splits at ; & | ( ) and newlines that
+    are outside quotes. Quoted text stays inside its word, comments and heredoc bodies are dropped: so
+    text that only mentions a command (a commit message, a grep, a file being written) is never a command
+    here. A command substitution, $(...) or `...`, stays in its word too, and the commands inside it come
+    just before the command that holds it, because the shell runs them: outside quotes, inside double
+    quotes and in a heredoc whose delimiter is not quoted. written, if given, collects {file: text} for
+    heredocs redirected to a file."""
+    segs, words, cur, has, pending, bodies, subs = [], [], [], False, [], [], []
+    i, n = 0, len(cmd)
+
+    def substitution(at, seg=None):
+        """Note the substitution that opens at `at`; give its whole text and the index after it."""
+        tick = cmd[at] == "`"
+        j = sub_end(cmd, at if tick else at + 1)
+        inner = cmd[at + 1:j].replace("\\`", "`") if tick else cmd[at + 2:j]  # \` inside `...` opens a nested one
+        subs.append((len(segs) if seg is None else seg, inner))
+        return cmd[at:j + 1], j + 1
+
+    def end_word():
+        nonlocal cur, has
+        if has:
+            words.append("".join(cur))
+        cur, has = [], False
+
+    def end_seg():
+        nonlocal words
+        end_word()
+        if words:
+            segs.append(words)
+        words = []
+
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                cur.append(cmd[i + 1])
+                has = True
+            i += 2
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            j = n if j < 0 else j
+            cur.append(cmd[i + 1:j])
+            has, i = True, j + 1
+        elif c == '"':
+            j = i + 1
+            while j < n and cmd[j] != '"':
+                if cmd.startswith("$(", j) or cmd[j] == "`":
+                    text, j = substitution(j)
+                    cur.append(text)
+                    continue
+                if cmd[j] == "\\" and j + 1 < n:
+                    j += 1
+                cur.append(cmd[j])
+                j += 1
+            has, i = True, j + 1
+        elif c == "`" or (c == "$" and cmd[i + 1:i + 2] == "("):
+            text, i = substitution(i)
+            cur.append(text)
+            has = True
+        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC.match(cmd, i):
+            m = HEREDOC.match(cmd, i)
+            end_word()
+            plain = m.group(2) is None and m.group(3) is None and not m.group(4)  # an unquoted delimiter: the shell expands the body
+            pending.append((m.group(2) or m.group(3) or m.group(5) or "", bool(m.group(1)), len(segs), plain))
+            i = m.end()
+        elif c == "\n":
+            end_seg()
+            i += 1
+            while pending:  # the lines up to each delimiter are file content, not commands
+                delim, tabs, seg, plain = pending.pop(0)
+                start = k = i
+                i = heredoc_end(cmd, i, delim, tabs)
+                bodies.append((seg, cmd[start:i]))
+                while plain and k < min(i, n):
+                    if cmd[k] == "\\":
+                        k += 2
+                    elif cmd.startswith("$(", k) or cmd[k] == "`":
+                        k = substitution(k, seg)[1]
+                    else:
+                        k += 1
+        elif c in ";&|()":
+            end_seg()
+            i += 1
+        elif c in " \t":
+            end_word()
+            i += 1
+        elif c == "#" and not has:
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+        else:
+            cur.append(c)
+            has, i = True, i + 1
+    end_seg()
+    for seg, body in bodies if written is not None else []:
+        w = segs[seg] if seg < len(segs) else []
+        for k, x in enumerate(w):  # cat > file <<EOF, cat <<EOF >> file, tee file <<EOF
+            target = w[k + 1] if x in (">", ">>", "tee") and k + 1 < len(w) else x.lstrip(">") if x.startswith(">") and len(x.lstrip(">")) else None
+            if target and not target.startswith("-"):
+                written[target] = body
+    if not subs:
+        return segs
+    out = []
+    for k in range(len(segs) + 1):
+        for at, text in subs:
+            if at == k:
+                out += shell_segments(text)
+        out += segs[k:k + 1]
+    return out
+
+
+def all_segments(cmd, cwd):
+    """Every simple command a line runs, as (words, script, script_args). script is None for the line's
+    own commands. A script the line executes is read one level deep: a file on disk, a file the same line
+    writes with a heredoc first, or the text given to `bash -c`."""
+    written, out = {}, []
+
+    def place(path):
+        return os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
+
+    top = shell_segments(cmd, written)
+    written = {place(k): v for k, v in written.items()}
+    for words in top:
+        out.append((words, None, []))
+        for env, argv in candidates(words):
+            prog, rest, body, name = argv[0], argv[1:], None, None
+            if prog in ("bash", "sh", "zsh", "source", "."):
+                k = 0
+                while k < len(rest) and rest[k].startswith("-"):
+                    if re.fullmatch(r"-[a-z]*c", rest[k]) and k + 1 < len(rest):
+                        body, name = rest[k + 1], prog + " -c"
+                        break
+                    k += 1
+                if body is None:
+                    if k >= len(rest):
+                        continue
+                    prog, rest = rest[k], rest[k + 1:]
+            if body is None:
+                path = place(prog)
+                name = os.path.basename(prog)
+                if path in written:
+                    body = written[path]
+                elif ("/" in prog or prog.endswith((".sh", ".zsh", ".bash"))) and os.path.isfile(path) and os.path.getsize(path) < 500000:
+                    text = read(path)
+                    body = text if text.startswith("#!") or prog.endswith((".sh", ".zsh", ".bash")) else None
+            if body and "gh " in body:
+                out += [(w, name, rest) for w in shell_segments(body)]
+    return out
+
+
+KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+WRAPPERS = {"env", "command", "exec", "nohup", "sudo", "caffeinate", "timeout", "nice", "builtin"}
+LAUNCHERS = {"bash", "sh", "zsh", "source", ".", "mac-build-lock"}
+
+
+def command_words(words):
+    """(env, argv) of a simple command: leading VAR=value words go to env; shell keywords and plain
+    wrappers (env, nohup, timeout 600, ...) are skipped, so argv starts with the program."""
+    env, i, wrapped = {}, 0, False
+    while i < len(words):
+        w = words[i]
+        m = re.match(r"([A-Za-z_]\w*)=(.*)$", w, re.S)
+        if m:
+            env[m.group(1)] = m.group(2)
+        elif w in KEYWORDS:
+            pass
+        elif w in WRAPPERS:
+            wrapped = True
+        elif wrapped and (w.startswith("-") or re.fullmatch(r"\d+[smhd]?", w)):
+            pass
+        else:
+            break
+        i += 1
+    return env, words[i:]
+
+
+def gh_command(argv):
+    """argv, or for a gh merge or rerun the same call with its command words first: `gh -R o/r pr merge 12`
+    and `/usr/local/bin/gh pr -R o/r merge 12` both read as `gh pr merge -R o/r 12`. gh takes inherited
+    flags anywhere, and before the subcommand a flag without `=` takes the next word as its value."""
+    if not argv or os.path.basename(argv[0]) != "gh":
+        return argv
+    names, flags, i = [], [], 1
+    while i < len(argv) and len(names) < 2 and argv[i] != "--":
+        a = argv[i]
+        if a.startswith("-") and len(a) > 1:
+            flags.append(a)
+            if "=" not in a and a not in ("--help", "-h", "--version") and (a.startswith("--") or len(a) == 2) and i + 1 < len(argv):
+                flags.append(argv[i + 1])
+                i += 1
+        else:
+            names.append(a)
+        i += 1
+    return ["gh"] + names + flags + argv[i:] if names in (["pr", "merge"], ["run", "rerun"]) else argv
+
+
+def candidates(words):
+    """The command itself, and the one after `--` when a runner carries it (mac-build-lock run x -- cmd)."""
+    env, argv = command_words(words)
+    argv = gh_command(argv)
+    out = [(env, argv)] if argv else []
+    if argv and "--" in argv and argv[0] not in ("gh", "git"):
+        env2, argv2 = command_words(argv[argv.index("--") + 1:])
+        if argv2:
+            out.append((dict(env, **env2), gh_command(argv2)))
+    return out
+
+
+def rerun_target(words, cfg):
+    """None, or (key, what) when this simple command reruns CI. key is what `ack rerun` must name:
+    the run ID, job-<id>, or the script's name. key is None when the command does not say which run."""
+    for env, argv in candidates(words):
+        if "--help" in argv:
+            continue
+        if argv[:3] == ["gh", "run", "rerun"]:
+            run_id = job = None
+            i = 3
+            while i < len(argv):
+                a = argv[i]
+                if a in ("-R", "--repo"):
+                    i += 1
+                elif a in ("-j", "--job"):
+                    job = argv[i + 1] if i + 1 < len(argv) else None
+                    i += 1
+                elif a.startswith("--job="):
+                    job = a[6:]
+                elif a.startswith("-") or re.match(r"\d*[<>]", a):
+                    pass
+                elif run_id is None:
+                    run_id = a
+                i += 1
+            if run_id and run_id.isdigit():
+                return run_id, "the rerun of run %s" % run_id
+            if run_id is None and job and job.isdigit():
+                return "job-" + job, "the rerun of job %s" % job
+            return None, "this rerun"
+        names = cfg.get("rerun_commands") or []
+        rest = argv[1:] if argv[0] in LAUNCHERS else argv[:1]
+        hit = next((k for k, w in enumerate(rest) if os.path.basename(w) in names), None) if names else None
+        if hit is not None:
+            script = os.path.basename(rest[hit])
+            args = (argv[1:] if argv[0] in LAUNCHERS else argv)[hit + 1:]
+            run_id = next((a for a in args if a.isdigit()), None)
+            return (run_id or script), "%s (a CI rerun script)%s" % (script, (" for run %s" % run_id) if run_id else "")
+    return None
+
+
+def merge_target(words):
+    """None, or (repo, target) for a `gh pr merge`: repo from -R/--repo/GH_REPO/a PR URL (else None),
+    target the PR number as text, a branch name, or None for the current branch."""
+    for env, argv in candidates(words):
+        if argv[:3] != ["gh", "pr", "merge"] or "--help" in argv:
+            continue
+        repo, target, i = env.get("GH_REPO"), None, 3
+        with_value = {"-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit"}
+        while i < len(argv):
+            a = argv[i]
+            if a in ("-R", "--repo"):
+                repo = argv[i + 1] if i + 1 < len(argv) else repo
+                i += 1
+            elif a.startswith("--repo="):
+                repo = a[7:]
+            elif a.startswith("-R") and len(a) > 2:
+                repo = a[2:].lstrip("=")
+            elif a in with_value:
+                i += 1
+            elif a.startswith("-") or re.match(r"\d*[<>]", a):
+                pass
+            elif target is None:
+                target = a
+            i += 1
+        m = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", target or "")
+        if m:
+            repo, target = m.group(1), m.group(2)
+        return slug_text(repo), target
+    return None
+
+
+def ack_key(kind, key, cwd):
+    """The key an ack is logged and looked up under, or None when it names nothing real. A rerun: the
+    run ID, job-<id> or the rerun script's name. A merge: owner/repo#<PR or branch>, with the repo taken
+    from a URL, from owner/repo#12, or from the folder the ack runs in."""
+    if kind == "rerun":
+        return key if re.fullmatch(r"[\w.-]+", key) and key != "RUN_ID" else None
+    m = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", key) or re.fullmatch(r"([\w.-]+/[\w.-]+)#([\w./-]+)", key)
+    if m:
+        return "%s#%s" % (m.group(1).lower(), m.group(2))
+    if not re.fullmatch(r"[\w./-]+", key) or key == "PR":
+        return None
+    owner, name = slug_of(cwd)
+    return ("%s/%s#%s" % (owner.lower(), name.lower(), key)) if owner else key
+
+
+def ack_problem(why):
+    """What is wrong with an ack's reason, or None."""
+    if len(why) < 15 or re.search(r"the cause, and what changed so it will pass|why it is safe to merge now|^<", why):
+        return "say the real cause in a full sentence (15+ characters), not the placeholder"
+    return None
+
+
+def ack_in_line(words, cwd):
+    """(kind, key) when this simple command is a `bf-assist ack` that will be accepted, else None."""
+    for env, argv in candidates(words):
+        if os.path.basename(argv[0]) != "bf-assist":
+            continue
+        a = argv[1:]
+        if "--project" in a:
+            del a[a.index("--project"):a.index("--project") + 2]
+        if len(a) >= 4 and a[0] == "ack" and a[1] in ("rerun", "merge"):
+            key = ack_key(a[1], a[2], cwd)
+            if key and not ack_problem(" ".join(" ".join(a[3:]).split())):
+                return a[1], key
+    return None
+
+
+def codex_brief(argv, before, cwd):
+    """The brief a `codex exec` call carries, as far as the hook can read it: an inline argument, or a
+    prompt file given as `< file`, "$(cat file)" or `cat file | codex exec -`. "" when it cannot be read."""
+    with_value = {"-m", "--model", "-c", "--config", "-C", "--cd", "-s", "--sandbox", "-p", "--profile", "-i", "--image", "-o",
+                  "--output-last-message", "--output-schema", "--color", "--add-dir", "--enable", "--disable", "--local-provider"}
+    texts, files, i = [], [], 0
+    while i < len(argv):
+        a = argv[i]
+        sub = re.fullmatch(r"\$\(\s*(?:cat\s+|<\s*)([^)|;&]+?)\s*\)", a)
+        if a in with_value or re.fullmatch(r"\d*>>?", a):
+            i += 1
+        elif a == "<":
+            files += argv[i + 1:i + 2]
+            i += 1
+        elif a.startswith("<"):
+            files.append(a[1:])
+        elif sub:
+            files.append(sub.group(1).strip("'\""))
+        elif re.fullmatch(r"\$\{?\w+\}?", a) or (a[:1] in ("$", "`") and "\n" not in a and " " not in a.strip("$(`)")):
+            pass  # a variable or a command's output: not readable here
+        elif not a.startswith("-") and not re.match(r"\d*>", a):
+            texts.append(a)
+        i += 1
+    if before and before[:1] == ["cat"]:
+        files += [x for x in before[1:] if not x.startswith("-")]
+    for f in files:
+        f = os.path.join(cwd, os.path.expanduser(f))
+        if os.path.isfile(f) and os.path.getsize(f) < 2000000:
+            texts.append(read(f))
+    return " ".join(texts).strip()
+
+
+# ---------------------------------------------------------------- whose turn this is
+
+def helper_run(inp):
+    """Why this session is a helper (a subagent, `claude -p`, `codex exec`), or "" for a session the
+    owner talks to. A helper's prompt is its brief, not an owner request, and it gets no lead brief."""
+    if inp.get("agent_id"):
+        return "subagent"
+    entry = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "")
+    if entry.startswith("sdk"):
+        return "claude -p (entrypoint %s)" % entry
+    head = ""
+    try:
+        with open(inp.get("transcript_path") or "", "rb") as f:
+            head = f.read(8000).decode("utf-8", "replace")
+    except Exception:
+        pass
+    m = re.search(r'"entrypoint":"(sdk[^"]*)"', head)
+    if m:
+        return "claude -p (transcript entrypoint %s)" % m.group(1)
+    if '"session_meta"' in head[:300] and re.search(r'"originator":"codex_exec"|"source":"exec"|"source":\{"subagent"', head):
+        return "codex exec (session_meta)"
+    pid = os.getppid()  # last, for a run whose session file is not written yet: the agent process that started this hook
+    for _ in range(6):
+        parts = run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], timeout=3).strip().split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            break
+        name = os.path.basename(parts[1])  # comm is the program's whole path, spaces included
+        if name in AGENT_BINARIES:
+            args = run(["ps", "-o", "args=", "-p", str(pid)], timeout=3)
+            if name == "codex" and re.search(r"\s(?:exec|review)(?:\s|$)", args):
+                return "codex exec (process)"
+            if name != "codex" and re.search(r"\s(?:-p|--print)(?:\s|$)", args):
+                return "%s -p (process)" % name
+            break
+        pid = int(parts[0])
+        if pid <= 1:
+            break
+    return ""
+
+
+def turn_kind(inp, text):
+    """owner, notice (a task, CI or scheduled notice started the turn), helper or local (a slash command)."""
+    body = re.sub(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+", "", text or "", flags=re.S).lstrip()
+    if body.startswith(NOTICE_TAGS):
+        return "notice"
+    if helper_run(inp):
+        return "helper"
+    if not body or body.startswith(LOCAL_TAGS):
+        return "local"
+    return "owner"
+
+
+def eta_claim(text):
+    """The clause where the agent gives the owner a completion time, or None."""
+    text = re.sub(r"```.*?```", " ", text or "", flags=re.S)
+    for clause in re.split(r"(?<=[.!?;])\s+|\n+|,\s+(?:so|but|and|then)\s+|\s+[—–]\s+", text):  # not at ":" ("ETA for #42: 7:30 PM")
+        c = clause.strip()
+        if not c or PAST.search(c):
+            continue
+        if ETA_WORD.search(c):
+            return c
+        if BY_TIME.search(c) and (FORWARD.search(c) or FINISHED_STATE.search(c)):
+            return c
+        if IN_SPAN.search(c) and FORWARD.search(c) and FINISH.search(c) and not RUNNISH.search(c):
+            return c
+    return None
+
+
+# ---------------------------------------------------------------- hooks
+
+def hook_out(event, context):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}))
+
+
+def nudge_mark(cfg, inp):
+    return os.path.join(cfg["state"], ".cache", "last-nudge-" + re.sub(r"[^\w-]", "", str(inp.get("session_id", "")))[:40])
+
+
+def nudge_open(cfg, inp):
+    """True when this session has had no brief within the nudge period. One limit for every event that injects it."""
+    mark = nudge_mark(cfg, inp)
+    return not (os.path.exists(mark) and time.time() - os.path.getmtime(mark) <= cfg.get("nudge_minutes", 30) * 60)
+
+
+def give_brief(cfg, inp, event, lines):
+    write_atomic(nudge_mark(cfg, inp), NOW.isoformat())
+    hook_out(event, brief(cfg, lines))
+
+
+def hook(cfg, event, inp):
+    state = cfg["state"]
+    if event == "session-start":
+        if not helper_run(inp):
+            give_brief(cfg, inp, "SessionStart", 24)
+    elif event == "pre-compact":
+        append(os.path.join(state, "compactions.log"), "%s | %s" % (NOW.strftime("%Y-%m-%dT%H:%MZ"), inp.get("session_id", "")))
+    elif event == "prompt":
+        text = inp.get("prompt") if isinstance(inp.get("prompt"), str) else ""
+        kind = turn_kind(inp, text)
+        if kind == "owner":
+            kept = WITHHELD if looks_secret(text) else short(text, 600)
+            append(os.path.join(state, "asks.jsonl"), json.dumps({"ts": NOW.strftime("%Y-%m-%dT%H:%M:%SZ"), "session": inp.get("session_id", ""), "text": kept}))
+        age = status_age(cfg)
+        if kind in ("owner", "local") and (age is None or age > FRESH) and nudge_open(cfg, inp):
+            give_brief(cfg, inp, "UserPromptSubmit", 12)
+    elif event == "post-tool":
+        # the tick: once per stale period, in every kind of turn (also ones a CI or helper notice started)
+        age = status_age(cfg)
+        # cheapest test first: the mark is one stat; helper_run may walk the process tree
+        if (age is None or age > cfg.get("nudge_minutes", 30) * 60) and nudge_open(cfg, inp) and not helper_run(inp):
+            give_brief(cfg, inp, "PostToolUse", 10)
+    elif event == "pre-tool":
+        return pre_tool(cfg, inp)
+    elif event == "stop":
+        if inp.get("stop_hook_active"):
+            return 0
+        said = inp.get("last_assistant_message") if isinstance(inp.get("last_assistant_message"), str) else ""
+        tp = inp.get("transcript_path") or ""
+        if not said and os.path.isfile(tp):
+            with open(tp, "rb") as f:
+                f.seek(max(0, os.path.getsize(tp) - 400000))
+                for ln in f.read().decode("utf-8", "replace").splitlines()[::-1]:
+                    if '"role":"assistant"' in ln[:400] and '"type":"text"' in ln:
+                        d = json.loads(ln)
+                        said = " ".join(b.get("text", "") for b in d["message"]["content"] if b.get("type") == "text")
+                        break
+        claim = eta_claim(said)
+        log = cfg["eta_log"]
+        logged = os.path.exists(log) and time.time() - os.path.getmtime(log) < 1200
+        if claim and not logged and not helper_run(inp):
+            print(json.dumps({"decision": "block", "reason": "[bf-assist] You gave the owner a time (\"%s\") without logging it. Run `bf-assist eta add <due-UTC> '<scope>'`, "
+                              "then tell the owner how far it moved from the first ETA (`bf-assist status` prints it). If it was not an ETA, say so and stop." % short(claim, 140)}))
+    return 0
+
+
+def tool_cwd(inp):
+    """Where a tool call runs: the directory the call itself names (Codex sends tool_input.workdir), read
+    against the session's cwd when it is relative, else the session's cwd."""
+    tin = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
+    base = expand(inp["cwd"] if isinstance(inp.get("cwd"), str) and inp["cwd"] else os.getcwd())
+    own = next((tin[k] for k in ("workdir", "cwd") if isinstance(tin.get(k), str) and tin[k]), None)
+    return expand(os.path.join(base, os.path.expanduser(own))) if own else base
+
+
+def pre_tool(cfg, inp):
+    state = cfg["state"]
+    tin = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
+    raw = tin.get("command", tin.get("cmd"))
+    cmd = shlex.join(str(x) for x in raw) if isinstance(raw, list) else raw if isinstance(raw, str) else ""  # argv keeps its quoting
+    tool = inp.get("tool_name") or ""
+    cwd = tool_cwd(inp)
+    if raw is not None:  # which shape each agent tool sends, by name and type only: never the content
+        shape = "%s | command is %s | tool_input keys: %s | event keys: %s" % (tool, type(raw).__name__, ",".join(sorted(tin)), ",".join(sorted(inp)))
+        seen_p = os.path.join(state, ".cache", "hook-shapes.json")
+        seen = last_json(seen_p)
+        if shape not in seen and len(seen) < 40:
+            seen[shape] = NOW.strftime("%Y-%m-%dT%H:%MZ")
+            try:
+                write_atomic(seen_p, json.dumps(seen, indent=1))
+            except OSError:
+                pass  # a note, never a reason to skip the gate
+    since = (NOW - dt.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%MZ")
+    recent = [a for a in read(os.path.join(state, "acks.log")).splitlines() if a[:17] >= since]
+
+    inline = set()  # acks earlier in this same command: they run first, so they count
+
+    def acked(kind, key):
+        return (kind, key) in inline or any(a.split(" | ")[1:3] == [kind, key] for a in recent)
+
+    age = status_age(cfg)
+    fresh = age is not None and age < FRESH
+    data = last_data(cfg)
+    segs = shell_segments(cmd) if cmd else []
+    for words, script, script_args in all_segments(cmd, cwd) if cmd else []:
+        argv = command_words(words)[1]
+        if script is None and argv[:1] == ["cd"] and len(argv) > 1:  # a later `gh pr merge` runs where the command went
+            there = os.path.normpath(os.path.join(cwd, os.path.expanduser(argv[1])))
+            cwd = there if os.path.isdir(there) else cwd
+        if script is None and ack_in_line(words, cwd):
+            inline.add(ack_in_line(words, cwd))
+            continue
+
+        rerun = rerun_target(words, cfg)
+        if rerun:
+            key, what = rerun
+            if script:  # a rerun inside a script this line runs: the run is the one named in it, or the one passed to it
+                key = key or next((a for a in script_args if a.isdigit()), None) or (script if re.fullmatch(r"[\w.-]+", script) else None)
+                what = "%s (it runs `gh run rerun`)%s" % (script, (" for run %s" % key) if key and key.isdigit() else "")
+            if key is None:  # no ack can name it, so none is offered
+                sys.stderr.write("Blocked by bf-assist: this rerun does not say which run it is (the ID is a variable, comes from a pipe or is missing), so its cause "
+                                 "cannot be checked. Run `bf-assist status` to see each failed run and its cause, then rerun one run with its ID written out.\n")
+                return 2
+            if not acked("rerun", key):
+                info = (data.get("runs") or {}).get(key)
+                why = ("Status says run %s ended as %s%s." % (key, info["cause"], " %d times in a row" % info["same"] if info["same"] > 1 else "")) if info else \
+                      ("Status is %s." % ("fresh but does not list this as a failed run" if fresh else "stale or missing: run `bf-assist status` first"))
+                sys.stderr.write("Blocked by bf-assist: %s needs its cause named first. %s\nRun the ack first, as its own command or earlier in the same one:\n"
+                                 "  bf-assist ack rerun %s 'the cause, and what changed so it will pass'\nthen retry. Rerun a real test failure only after fixing it.\n" % (what, why, key))
+                return 2
+
+        merge = merge_target(words)
+        if merge:
+            repo, target = merge
+            if not repo:
+                owner, name = slug_of(cwd)
+                repo = ("%s/%s" % (owner, name)).lower() if owner else None
+            if repo and data.get("repos") and repo not in data["repos"]:
+                continue  # not one of this project's repos: nothing here knows it
+            prs = data.get("prs") or {}
+            if target and not re.fullmatch(r"[\w./:-]+", target):  # "$2", "$(...)": the PR passed to a script, if any
+                target = next((a for a in script_args if a.isdigit()), "") if script else ""
+                literal = bool(target)
+            else:
+                literal = True
+            num = target if target and target.isdigit() else None
+            if literal and num is None:  # a branch name, or the branch checked out where the command runs
+                target = target or run(["git", "-C", cwd, "branch", "--show-current"]).strip()
+                num = next((k.rsplit("#", 1)[1] for k, v in prs.items() if v.get("branch") == target and (not repo or k.lower().startswith(repo + "#"))), None)
+            if not (num or target):  # no ack can name it, so none is offered
+                sys.stderr.write("Blocked by bf-assist: this merge does not say which PR it is (the number is a variable, or no branch is checked out), so it "
+                                 "cannot be checked. Run `bf-assist status`, read the PR's line, then merge it with its number written out.\n")
+                return 2
+            key = "%s#%s" % (repo, num or target) if repo else (num or target)
+            if acked("merge", key):
+                continue
+            how = "bf-assist ack merge '%s' 'why it is safe to merge now'\n(run the ack first, as its own command or earlier in the same one)" % key
+            where = key if repo else "PR %s" % key
+            if not fresh:
+                sys.stderr.write("Blocked by bf-assist: status is stale or missing, so %s is unchecked. Run `bf-assist status`, read its line, then retry the merge. "
+                                 "If the owner's rules allow merging without that:\n  %s\n" % (where, how))
+                return 2
+            if (repo in (data.get("no_pr_data") or [])) if repo else data.get("no_pr_data"):
+                sys.stderr.write("Blocked by bf-assist: the last status has NO PR DATA (%s), so %s cannot be checked. Fix that and run `bf-assist status`. "
+                                 "If the owner's rules allow merging without the check:\n  %s\n" % (data.get("gh") or "GitHub could not be read", where, how))
+                return 2
+            hits = [v for k, v in prs.items() if num and k.endswith("#" + num) and (not repo or k.lower().startswith(repo + "#"))]
+            if not hits and ((repo in (data.get("incomplete") or [])) if repo else data.get("incomplete")):
+                sys.stderr.write("Blocked by bf-assist: the last status has INCOMPLETE PR DATA (not every open PR was read), and %s is not among those it "
+                                 "read, so it cannot be checked. Read the PR on GitHub. If the owner's rules allow merging without the check:\n  %s\n" % (where, how))
+                return 2
+            blockers = sorted({b for v in hits for b in v["blockers"]})
+            if blockers:
+                sys.stderr.write("Blocked by bf-assist: %s still has: %s. Clear them. If the owner's rules allow merging anyway:\n  %s\n" % (where, "; ".join(blockers), how))
+                return 2
+
+    # a helper brief the hook can read: an Agent/Task prompt, or what a `codex exec` call carries
+    briefs = []
+    if tool in ("Agent", "Task", "spawn_subagent"):
+        briefs.append(" ".join(str(tin.get(k) or "") for k in ("description", "prompt")))
+    for k, words in enumerate(segs):
+        for env, argv in candidates(words):
+            if argv[:2] == ["codex", "exec"]:
+                briefs.append(codex_brief(argv[2:], command_words(segs[k - 1])[1] if k else [], cwd))
+    for text in briefs:
+        if not text.strip():
+            continue  # a prompt from a pipe or a variable: nothing to inspect, so nothing to say
+        missing = [name for name, pat in (("the plan item or PR it serves", r"#\d+|plan item|branch:|no-plan-item"),
+                                          ("how to tell it is done (the check to run)", r"done when|acceptance|verify|passes|check"),
+                                          ("what to report back", r"report|reply with|return")) if not re.search(pat, text, re.I)]
+        if missing:
+            hook_out("PreToolUse", "[bf-assist] This helper brief does not state: %s. Add them, and add the item to the plan with `owner: <helper>` "
+                                   "so it cannot be dropped at handoff." % "; ".join(missing))
+            break
+    return 0
+
+
+def hook_main(name, event):
+    try:
+        inp = json.load(sys.stdin)
+    except Exception:
+        inp = {}
+    inp = inp if isinstance(inp, dict) else {}
+    for camel, snake in (("sessionId", "session_id"), ("toolName", "tool_name"), ("toolInput", "tool_input"), ("transcriptPath", "transcript_path"),
+                         ("stopHookActive", "stop_hook_active"), ("lastAssistantMessage", "last_assistant_message"), ("agentId", "agent_id")):
+        if snake not in inp and camel in inp:  # Grok sends camelCase, with most snake_case names beside it
+            inp[snake] = inp[camel]
+    # the project is the one the tool call runs in; a call sent somewhere unregistered still belongs to the session's project
+    cfg = load_project(name, cwd=tool_cwd(inp)) or load_project(name, cwd=inp.get("cwd") if isinstance(inp.get("cwd"), str) else None)
+    if cfg is None:
+        return 0  # hooks act only in folders the registry names
+    return hook(cfg, event, inp)
+
+
+# ---------------------------------------------------------------- other commands
+
+def handoff(cfg):
+    full = do_status(cfg)
+    oa = [a for a in asks(cfg) if not a["done"]]
+    path = os.path.join(cfg["state"], "handoff.md")
+    body = ["# Handoff: %s, %s" % (cfg["name"], NOW.strftime("%Y-%m-%d %H:%MZ")), "",
+            "Written by `bf-assist handoff`. A new session reads this, then the plan, then runs `bf-assist status`.", "",
+            "## Goal and what the owner last said", "<fill in: two lines, in the owner's words where possible>", "",
+            "## Decisions still in force that are not in the plan or the rules", "<fill in, or 'none'>", "",
+            "## Open owner requests"] + (["- %d. %s %s" % (a["n"], a["ts"][:16], a["text"]) for a in oa] or ["- none captured"]) + \
+           ["", "## Status at handoff", "```", full.rstrip(), "```", "",
+            "## In flight that the status cannot see", "<helpers running, local runs, things waiting on the owner>", ""]
+    write_atomic(path, "\n".join(body))
+    print("wrote", path, "- fill in the three <fill in> parts before ending the session")
+
+
+def memory_lint(d):
+    files = sorted(f for f in os.listdir(d) if f.endswith(".md") and f != "MEMORY.md")
+    index = read(os.path.join(d, "MEMORY.md"))
+    linked = set(re.findall(r"\]\(([^)]+\.md)\)", index))
+    words = {}
+    for f in files:
+        words[f] = set(re.findall(r"[a-z]{4,}", f.lower()))
+    # a word in half the file names or more (a project prefix such as "acme-") says nothing about the rule
+    common = {w for w in set().union(*words.values()) if len(files) >= 4 and sum(w in s for s in words.values()) * 2 >= len(files)}
+    for f in files:
+        words[f] -= common
+    dup = []
+    for i, a in enumerate(files):
+        for b in files[i + 1:]:
+            u = words[a] | words[b]
+            if u and len(words[a] & words[b]) / len(u) >= 0.6:
+                dup.append((a, b))
+    lines = [l for l in index.splitlines() if l.strip().startswith("- [")]
+    twice = sorted({x for x in re.findall(r"\]\(([^)]+)\)", index) if index.count("](%s)" % x) > 1})
+    stale = [f for f in files if re.search(r"(until|through|expires|to) (dec|nov|oct|\d{1,2}[-/]\d{1,2})|trial|temporary|for now", read(os.path.join(d, f))[:1500], re.I)]
+    print("%s\n  %d rule files, index %d lines / %d bytes (budget: 40 lines)" % (d.replace(HOME, "~"), len(files), len(lines), len(index)))
+    if len(lines) > 40:
+        print("  ! index is over budget by %d lines: merge or retire rules" % (len(lines) - 40))
+    for x in twice:
+        print("  ! listed more than once in the index:", x)
+    for f in sorted(set(files) - linked):
+        print("  ! not in the index (never loaded):", f)
+    for f in sorted(linked - set(files)):
+        print("  ! index points to a missing file:", f)
+    for a, b in dup[:12]:
+        print("  ? likely the same rule twice: %s ~ %s" % (a, b))
+    if stale:
+        print("  ? %d file(s) mention a trial, an end date or 'for now' (check they still apply): %s" % (len(stale), short(", ".join(stale), 200)))
+
+
+def main():
+    a = sys.argv[1:]
+    name = None
+    if "--project" in a:
+        i = a.index("--project")
+        name = a[i + 1]
+        del a[i:i + 2]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd = a[0]
+    if cmd == "memory-lint":
+        dirs = a[1:] or [os.path.join(HOME, ".claude/projects", os.getcwd().replace("/", "-").replace(".", "-"), "memory")]
+        for d in dirs:
+            memory_lint(expand(d)) if os.path.isdir(expand(d)) else print("no such folder:", d)
+        return 0
+    if cmd == "hook":
+        try:
+            return hook_main(name, a[1] if len(a) > 1 else "")
+        except (Exception, SystemExit) as e:  # a hook must never fail the agent's turn
+            line, tb = 0, e.__traceback__
+            while tb is not None:  # the last line of this file on the way to the error
+                if tb.tb_frame.f_code.co_filename == __file__:
+                    line = tb.tb_lineno
+                tb = tb.tb_next
+            sys.stderr.write("bf-assist: hook error ignored (%s%s)\n" % (type(e).__name__, (" at line %d" % line) if line else ""))
+            return 0
+    reg_path, projects, problem = registry()
+    if cmd == "fleet":
+        for k in sorted(projects):
+            c = load_project(k)
+            age = status_age(c)
+            d = last_data(c)
+            if not d or age is None:
+                print("%-12s no status yet" % k)
+                continue
+            kinds = {}
+            for f in d.get("flags", []):
+                kinds[f[0]] = kinds.get(f[0], 0) + 1
+            plan = d.get("plan")
+            etas = eta_rows(c)
+            print("%-12s %3d min old | plan %s | flags: %s | ETA %s%s" % (
+                k, age // 60, ("%d done, %d open, %d gaps" % (plan["done"], plan["open"], plan["gap"])) if plan else "NONE",
+                ", ".join("%s×%d" % kv for kv in sorted(kinds.items())) or "none",
+                owner_time(etas[-1][1], c) + (" (moved %+.1f h)" % ((etas[-1][1] - etas[0][1]).total_seconds() / 3600) if len(etas) > 1 else "") if etas else "none logged",
+                " | NO PR DATA" if d.get("no_pr_data") else " | INCOMPLETE PR DATA" if d.get("incomplete") else ""))
+        if problem:
+            print("registry %s %s" % (reg_path, problem))
+        return 0
+    cfg = load_project(name)
+    if cfg is None:
+        sys.exit("bf-assist: this folder is not in a registered project (registry %s%s). Add it to a project's \"match\" paths, or pass --project NAME."
+                 % (reg_path, (" " + problem) if problem else ""))
+    if cmd == "status":
+        max_age = int(a[a.index("--max-age") + 1]) if "--max-age" in a else 0
+        sys.stdout.write(do_status(cfg, "--flags" in a, max_age, "--json" in a))
+    elif cmd == "brief":
+        print(brief(cfg))
+    elif cmd == "eta" and len(a) >= 4 and a[1] == "add":
+        due = when(a[2] if a[2].endswith("Z") else a[2] + "Z")
+        own = os.path.dirname(cfg["eta_log"]) == cfg["state"]  # an ETA log kept with the project's notes keeps that folder's modes
+        if not os.path.exists(cfg["eta_log"]):
+            append(cfg["eta_log"], "# ETA log\n\nOne line per ETA given to the owner, in UTC. Start a new `## ` heading when a new plan starts.\n\n## " + os.path.basename(cfg["plan"]), own)
+        append(cfg["eta_log"], "- %s | due %s | %s" % (NOW.strftime("%Y-%m-%dT%H:%MZ"), due.strftime("%Y-%m-%dT%H:%MZ"), " ".join(a[3:])), own)
+        rows = eta_rows(cfg)
+        print("logged. Due %s. %s" % (owner_time(due, cfg), ("This is %+.1f h from the first ETA (%s): say so." % (
+            (due - rows[0][1]).total_seconds() / 3600, owner_time(rows[0][1], cfg))) if len(rows) > 1 else "This is the first ETA for this plan."))
+    elif cmd == "ask" and len(a) >= 2 and a[1] == "list":
+        for r in asks(cfg):
+            print("%3d %s %s %s" % (r["n"], "done" if r["done"] else "OPEN", r["ts"][:16], short(r["text"], 140) + ((" -> " + r["done"]) if r["done"] else "")))
+    elif cmd == "ask" and len(a) >= 4 and a[1] == "done":
+        append(os.path.join(cfg["state"], "asks-done.log"), "%s | %s | %s" % (NOW.strftime("%Y-%m-%dT%H:%MZ"), a[2], " ".join(a[3:])))
+    elif cmd == "ack" and len(a) >= 4 and a[1] in ("rerun", "merge"):
+        key, why = ack_key(a[1], a[2], os.getcwd()), " ".join(" ".join(a[3:]).split())
+        if not key:
+            sys.exit("bf-assist: name the %s itself, as the gate's message wrote it" % ("PR (12, owner/repo#12 or its URL)" if a[1] == "merge" else "run (its ID, job-<id> or the script's name)"))
+        if ack_problem(why):
+            sys.exit("bf-assist: " + ack_problem(why))
+        append(os.path.join(cfg["state"], "acks.log"), "%s | %s | %s | %s" % (NOW.strftime("%Y-%m-%dT%H:%MZ"), a[1], key, why))
+        print("logged %s %s; the gate lets it through for 20 minutes" % (a[1], key))
+    elif cmd == "handoff":
+        handoff(cfg)
+    else:
+        print(__doc__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
