@@ -40,11 +40,22 @@ def out(x):
 if a[:2] == ["auth", "status"]:
     sys.exit(0)
 if a[:2] == ["api", "graphql"]:
-    f = dict(a[i + 1].split("=", 1) for i, x in enumerate(a) if x == "-F")
+    f = dict(a[i + 1].split("=", 1) for i, x in enumerate(a) if x in ("-F", "-f"))
     nodes = d["graphql"].get("%s/%s" % (f["owner"], f["name"]))
     if nodes is None:
         sys.exit(1)
-    out({"data": {"repository": {"pullRequests": {"nodes": nodes}}}})
+    size = d.get("page", {})  # GitHub's page sizes unless a fixture makes them small
+    def page(items, n, cursor):
+        start = int(cursor or 0)
+        return {"pageInfo": {"hasNextPage": start + n < len(items), "endCursor": str(start + n)}, "nodes": items[start:start + n]}
+    if "number" in f:  # the review threads of one PR, after a cursor
+        one = next(p for p in nodes if p["number"] == int(f["number"]))
+        out({"data": {"repository": {"pullRequest": {"reviewThreads": page(one["reviewThreads"]["nodes"], size.get("threads", 100), f.get("threads"))}}}})
+    if f.get("after") and f["after"] == d.get("graphql_fails_at"):
+        sys.exit(1)
+    prs = page(nodes, size.get("prs", 50), f.get("after"))
+    prs["nodes"] = [dict(p, reviewThreads=page(p["reviewThreads"]["nodes"], size.get("threads", 100), None)) for p in prs["nodes"]]
+    out({"data": {"repository": {"pullRequests": prs}}})
 if a[:2] == ["run", "list"]:
     out(d["runs"].get(opt("--repo"), []))
 if a[:2] == ["pr", "view"]:
@@ -76,10 +87,10 @@ def pr(n, branch, sha, title, mergeable='MERGEABLE', rollup='SUCCESS', threads=0
             'reviewThreads': {'nodes': [thread] * threads}}
 
 
-def gh_run(run_id, branch, sha, conclusion, attempt=1, event='pull_request', ago=30):
-    return {'databaseId': run_id, 'status': 'completed', 'conclusion': conclusion, 'headBranch': branch,
+def gh_run(run_id, branch, sha, conclusion, attempt=1, event='pull_request', ago=30, status='completed', workflow='CI'):
+    return {'databaseId': run_id, 'status': status, 'conclusion': conclusion, 'headBranch': branch,
             'headSha': sha, 'event': event, 'createdAt': iso(ago + 20), 'updatedAt': iso(ago),
-            'startedAt': iso(ago + 20), 'attempt': attempt, 'workflowName': 'CI'}
+            'startedAt': iso(ago + 20), 'attempt': attempt, 'workflowName': workflow}
 
 
 def job(job_id):
@@ -129,6 +140,9 @@ PLAN = """# App: test plan
 - Not started branch:feat/no-pr-yet
 - Item with nothing yet
 - Checked by hand done: merged in #9, checked by hand
+- Finished fix branch:feat/merged done: merged in #9, verified live
+- Merged with its branch kept #9 branch:feat/merged-too
+- Open with its branch kept #14 branch:feat/clean
 
 ## Deferred
 
@@ -259,11 +273,11 @@ class BfAssist(unittest.TestCase):
     def hook(self, event, inp, env=None):
         return self.call(['hook', event], inp, env)
 
-    def pre(self, cmd, cwd=None, tool='Bash', session='s-gate', extra=None):
+    def pre(self, cmd, cwd=None, tool='Bash', session='s-gate', extra=None, env=None):
         inp = {'session_id': session, 'cwd': cwd or self.REPO, 'hook_event_name': 'PreToolUse', 'tool_name': tool,
                'tool_input': {'command': cmd}}
         inp.update(extra or {})
-        return self.hook('pre-tool', inp)
+        return self.hook('pre-tool', inp, env)
 
     def prompt(self, text, session='s-owner', env=None, **more):
         return self.hook('prompt', dict({'session_id': session, 'cwd': self.REPO, 'prompt': text}, **more), env)
@@ -325,7 +339,93 @@ class BfAssist(unittest.TestCase):
         self.assertEqual(sorted(d['prs']['example-org/app#12']['blockers']),
                          ['1 unresolved review threads', 'CI LOCK TIMEOUT', 'conflicts'])
         self.assertEqual(d['prs']['example-org/app#14']['blockers'], [])
-        self.assertEqual(d['plan'], {'done': 2, 'open': 4, 'gap': 2})
+        self.assertEqual(d['plan'], {'done': 4, 'open': 5, 'gap': 2})
+
+    def test_finished_item_may_keep_its_branch(self):
+        out = self.status_out
+        self.assertNotIn('branch feat/merged: NO PR YET', out)
+        self.assertNotIn('branch feat/merged-too: NO PR YET', out)
+        self.assertNotIn('"Finished fix"', out)  # not an ATTENTION line
+        self.assertNotIn('feat/clean has a PR now', out)  # the item names that PR already
+        self.assertIn('branch feat/no-pr-yet: NO PR YET', out)  # unfinished work with no PR is still a gap
+
+    def test_running_and_failed_runs_both_block(self):
+        d, one, two, three = fixtures(), '1' * 40, '2' * 40, '3' * 40
+        d['graphql']['example-org/app'] += [pr(20, 'feat/running', one, 'Still running', rollup='PENDING'),
+                                            pr(21, 'feat/mixed', two, 'One failed, one running', rollup='PENDING'),
+                                            pr(22, 'feat/two-failed', three, 'Two workflows failed', rollup='FAILURE')]
+        d['runs']['example-org/app'] += [gh_run(3001, 'feat/running', one, None, status='in_progress'),
+                                         gh_run(3002, 'feat/mixed', two, None, status='queued', workflow='Lint'),
+                                         gh_run(3003, 'feat/mixed', two, 'failure'),
+                                         gh_run(3004, 'feat/two-failed', three, 'failure'),
+                                         gh_run(3005, 'feat/two-failed', three, 'failure', workflow='Lint')]
+        d['jobs'].update({'3003/1': [job(503)], '3004/1': [job(504)], '3005/1': [job(505)]})
+        d['annotations'].update({'503': [{'message': 'Process completed with exit code 65.'}],
+                                 '504': [{'message': 'Gave up after 30 min waiting for the build lock'}],
+                                 '505': [{'message': 'Process completed with exit code 65.'}]})
+        d['logs'].update({'503': '✘ Test "loginWorks" recorded an issue\n', '505': '✘ Test "lintPasses" recorded an issue\n'})
+        env, out, last = self.other_status('runs', d)
+        prs = last['prs']
+        self.assertEqual(prs['example-org/app#20']['blockers'], ['CI still running'])
+        self.assertEqual(sorted(prs['example-org/app#21']['blockers']), ['CI REAL FAILURE', 'CI still running'])
+        self.assertEqual(sorted(prs['example-org/app#22']['blockers']), ['CI LOCK TIMEOUT', 'CI REAL FAILURE'])
+        self.assertEqual(last['runs']['3003']['cause'], 'REAL FAILURE')
+        self.assertEqual(last['runs']['3005']['cause'], 'REAL FAILURE')
+        self.assertIn('#21 run 3003 REAL FAILURE', out)
+        self.assertRegex(out, r'ci=queued \d+ min; REAL FAILURE: tests: loginWorks')
+        for n, said in ((20, 'CI still running'), (21, 'CI REAL FAILURE; CI still running')):
+            with self.subTest(n):
+                code, _, err = self.pre('gh pr merge %d --squash' % n, env=env)
+                self.assertEqual(code, 2, err)
+                self.assertIn(said, err)
+        self.assertEqual(self.pre('gh pr merge 14 --squash', env=env)[0], 0)
+
+    def test_every_page_of_prs_and_threads_is_read(self):
+        d = fixtures()
+        d['page'] = {'prs': 2, 'threads': 2}
+        d['graphql']['example-org/app'].append(pr(17, 'feat/much-review', '4' * 40, 'Much review', threads=5))
+        d['graphql']['example-org/app'][-1]['reviewThreads']['nodes'][:4] = [{'isResolved': True, 'comments': {'nodes': []}}] * 4
+        env, out, last = self.other_status('pages', d)
+        self.assertEqual(sorted(last['prs']), ['example-org/app#%d' % n for n in (12, 14, 15, 16, 17)] + ['example-org/web#12'])
+        self.assertEqual(last['incomplete'], [])
+        self.assertNotIn('INCOMPLETE', out)
+        self.assertEqual(last['prs']['example-org/app#17']['blockers'], ['1 unresolved review threads'])  # the fifth thread, on page 3
+        self.assertIn('unresolved review threads', self.pre('gh pr merge 17 --squash', env=env)[2])
+        code, _, err = self.pre('gh pr merge 16 --squash', env=env)  # on the second page of PRs
+        self.assertEqual(code, 2)
+        self.assertIn('CI REAL FAILURE', err)
+
+    def test_a_page_limit_marks_status_incomplete(self):
+        d = fixtures()
+        d['page'] = {'prs': 2, 'threads': 2}
+        many = [pr(n, 'feat/n%d' % n, '%040d' % n, 'Change %d' % n) for n in range(121, 100, -1)]  # 21 PRs: one past the limit
+        many[0]['reviewThreads']['nodes'] = [{'isResolved': True, 'comments': {'nodes': []}}] * 21  # one thread past the limit
+        d['graphql']['example-org/app'] = many
+        env, out, last = self.other_status('limit', d)
+        self.assertEqual(last['incomplete'], ['example-org/app'])
+        self.assertIn('INCOMPLETE PR DATA', out.splitlines()[0])
+        self.assertIn('INCOMPLETE PR DATA for example-org/app: only its 20 newest open PRs were read', out)
+        self.assertIn('INCOMPLETE PR DATA', next(ln for ln in self.call(['fleet'], env=env)[1].splitlines() if ln.startswith('app ')))
+        self.assertNotIn('example-org/app#101', last['prs'])
+        self.assertEqual(last['prs']['example-org/app#121']['blockers'], ['review threads past the first 20 unchecked'])
+        self.assertEqual(last['prs']['example-org/app#120']['blockers'], [])
+        code, _, err = self.pre('gh pr merge 101 --squash', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('INCOMPLETE PR DATA', err)
+        self.assertIn("ack merge 'example-org/app#101' ", err)
+        code, _, err = self.pre('gh pr merge 121 --squash', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('review threads past the first 20 unchecked', err)
+        self.assertEqual(self.pre('gh pr merge 120 --squash', env=env)[0], 0)
+        self.assertEqual(self.pre('gh pr merge 12 --squash', cwd=self.WEB, env=env)[0], 0)  # the other repo was read whole
+
+        d = fixtures()
+        d.update(page={'prs': 2, 'threads': 2}, graphql_fails_at='2')  # the second page of PRs cannot be read
+        env, out, last = self.other_status('lostpage', d)
+        self.assertEqual(last['incomplete'], ['example-org/app'])
+        self.assertEqual(last['no_pr_data'], [])
+        self.assertIn('only its 2 newest open PRs were read', out)
+        self.assertEqual(self.pre('gh pr merge 16 --squash', env=env)[0], 2)
 
     def test_gh_calls_are_read_only(self):
         calls = self.gh_log.read_text().splitlines()
@@ -449,6 +549,9 @@ class BfAssist(unittest.TestCase):
                                ('after &&, env and a pipe', 'cd /tmp && GH_PAGER= gh run rerun 456 --failed 2>&1 | tail -3', '456'),
                                ('after ; and a newline', 'sleep 5; gh run rerun 457\ngh run rerun 458', '457'),
                                ('bash -c', "bash -c 'sleep 60; gh run rerun 4243 --failed'", '4243'),
+                               ('-R before run', 'gh -R example-org/app run rerun 555 --failed', '555'),
+                               ('--repo before run, gh by its path', '/usr/local/bin/gh --repo example-org/app run rerun 556', '556'),
+                               ('-R between run and rerun', 'gh run -R example-org/app rerun --job 987655', 'job-987655'),
                                ('rerun-locked.sh with a run ID', '%s/scripts/rerun-locked.sh 12345678900' % self.notes, '12345678900'),
                                ('serial-rerun.sh by name', 'nohup bash %s/serial-rerun.sh > %s/serial.log 2>&1 &' % (self.notes, self.work), 'serial-rerun.sh'),
                                ('rerun-with-report.sh with a run ID', 'cd %s && ./rerun-with-report.sh %s 777' % (self.notes, self.REPO), '777')):
@@ -460,6 +563,52 @@ class BfAssist(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn('bf-assist status', err)
         self.assertNotIn('ack rerun', err)
+
+    def test_command_substitutions_are_commands(self):
+        good = 'LOCK TIMEOUT on the UI tests; the lock is free now'
+        for name, cmd in (('assignment', 'out=$(gh run rerun 555 --failed)'),
+                          ('inside double quotes', 'echo "$(gh run rerun 555 --failed)"'),
+                          ('backticks', 'echo `gh run rerun 555 --failed`'),
+                          ('backticks inside double quotes', 'git commit -m "reran `gh run rerun 555`"'),
+                          ('nested', 'x="$(echo "a ) b" "$(gh run rerun 555)")"'),
+                          ('nested backticks', 'x=`echo \\`gh run rerun 555\\``'),
+                          ('heredoc with a plain delimiter', 'cat <<EOF\nresult: $(gh run rerun 555)\nEOF'),
+                          ('ack after the substitution', "out=$(gh run rerun 555); bf-assist ack rerun 555 '%s'" % good)):
+            with self.subTest(name):
+                code, _, err = self.pre(cmd)
+                self.assertEqual(code, 2, err)
+                self.assertIn('ack rerun 555 ', err)
+        code, _, err = self.pre('n=$(gh pr merge 12 --squash 2>&1)')
+        self.assertEqual(code, 2)
+        self.assertIn("ack merge 'example-org/app#12' ", err)
+        for name, cmd in (('single quotes', "echo '$(gh run rerun 555)' '`gh pr merge 12`'"),
+                          ('escaped inside double quotes', 'echo "\\$(gh run rerun 555) \\`gh pr merge 12\\`"'),
+                          ('heredoc with a quoted delimiter', "cat <<'EOF'\n$(gh run rerun 555)\nEOF"),
+                          ('message from a quoted heredoc', 'git commit -m "$(cat <<\'EOF\'\nDon\'t run `gh pr merge 12` (yet: "gh run rerun 555" '
+                                                            'is gated).\nEOF\n)" && git log -1 --oneline'),
+                          ('a substitution that reads', 'n=$(gh run view 555 --json status) && echo "$((1 + 2)) $n"'),
+                          ('ack before the substitution', "bf-assist ack rerun 555 '%s' && out=$(gh run rerun 555 --failed)" % good)):
+            with self.subTest(name):
+                self.assertEqual(self.pre(cmd)[0], 0)
+
+    def test_tool_workdir_wins_over_the_session_cwd(self):
+        def codex(cmd, cwd, workdir):
+            return self.hook('pre-tool', {'session_id': 's-wd', 'cwd': cwd, 'tool_name': 'Bash',
+                                          'tool_input': {'cmd': cmd, 'workdir': workdir}})
+        for name, cwd, workdir in (('another repo of the project', self.WEB, self.REPO),
+                                   ('relative to the session cwd', self.WEB, '../app'),
+                                   ('from an unregistered session folder', str(self.home / 'dev/outside'), self.REPO)):
+            with self.subTest(name):
+                code, _, err = codex('gh pr merge 12 --squash', cwd, workdir)
+                self.assertEqual(code, 2, err)
+                self.assertIn("ack merge 'example-org/app#12' ", err)
+        self.assertEqual(codex('gh pr merge 12 --squash', self.REPO, self.WEB)[0], 0)  # web #12 is clean
+        code, _, err = codex('gh pr merge -R example-org/app 12', self.REPO, str(self.home / 'dev/outside'))
+        self.assertEqual(code, 2, err)  # sent elsewhere, still this session's project
+        (self.work / 'again.sh').write_text('#!/bin/bash\ngh run rerun "$1" --failed\n')
+        code, _, err = codex('./again.sh 778', self.REPO, str(self.work))
+        self.assertEqual(code, 2, err)  # a script is read from where the call runs
+        self.assertIn('ack rerun 778 ', err)
 
     def test_ack_and_rerun_in_one_command(self):
         good = 'LOCK TIMEOUT on the UI tests; the lock is free now'
@@ -519,13 +668,19 @@ class BfAssist(unittest.TestCase):
                                ('--repo= after the number', 'gh pr merge 12 --repo=example-org/app --squash', self.REPO),
                                ('PR URL', 'gh pr merge https://github.com/example-org/app/pull/12 --squash', self.WEB),
                                ('branch name', 'gh pr merge feat/blocked --squash', self.REPO),
-                               ('after cd &&', 'cd %s && gh pr merge 12 --squash' % self.REPO, self.WEB)):
+                               ('after cd &&', 'cd %s && gh pr merge 12 --squash' % self.REPO, self.WEB),
+                               ('-R before pr', 'gh -R example-org/app pr merge 12 --squash', self.WEB),
+                               ('--repo= before pr', 'gh --repo=example-org/app pr merge 12 --squash', self.WEB),
+                               ('--repo between pr and merge', 'gh pr --repo example-org/app merge 12', self.WEB),
+                               ('gh by its path', '/usr/local/bin/gh pr merge 12 --squash', self.REPO)):
             with self.subTest(name):
                 code, _, err = self.pre(cmd, cwd=cwd)
                 self.assertEqual(code, 2, err)
                 self.assertIn('still has', err)
                 self.assertIn("ack merge '%s#12' " % slug, err)
         self.assertEqual(self.pre('gh pr merge -R example-org/web 12 --squash')[0], 0)
+        self.assertEqual(self.pre('gh -R example-org/web pr merge 12 --squash')[0], 0)
+        self.assertEqual(self.pre('gh -R example-org/app pr view 12 --json state')[0], 0)
         self.assertEqual(self.pre('gh pr merge 12 --squash', cwd=self.WEB)[0], 0)
         self.assertEqual(self.pre('gh pr merge -R someone/else 5 --squash')[0], 0)
         self.assertEqual(self.pre('gh pr merge -R someone/else "$PR" --squash')[0], 0)
@@ -564,13 +719,24 @@ class BfAssist(unittest.TestCase):
 
     # ------------------------------------------------------------ gh missing or signed out
 
-    def other_state_env(self, **env):
-        alt = self.root / 'state-nogh'
+    def other_state_env(self, name='nogh', data=None, **env):
+        """The same project with its own state folder, and its own gh fixtures when data is given."""
+        alt = self.root / ('state-' + name)
         reg = json.loads(json.dumps(self.registry))
         reg['projects']['app']['state'] = str(alt)
-        path = self.work / 'registry-nogh.json'
+        path = self.work / ('registry-%s.json' % name)
         path.write_text(json.dumps(reg))
+        if data is not None:
+            (self.work / ('gh-%s.json' % name)).write_text(json.dumps(data))
+            env['FAKE_GH_DATA'] = str(self.work / ('gh-%s.json' % name))
         return alt, dict(self.E, BF_ASSIST_REGISTRY=str(path), **env)
+
+    def other_status(self, name, data):
+        """Status over other fixtures: (env, text, last.json)."""
+        alt, env = self.other_state_env(name, data)
+        code, out, err = self.call(['status'], env=env, cwd=self.REPO)
+        self.assertEqual(code, 0, err)
+        return env, out, json.loads((alt / '.cache' / 'last.json').read_text())
 
     def test_status_without_gh(self):
         alt, env = self.other_state_env(PATH=str(self.tools))

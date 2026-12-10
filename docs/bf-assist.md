@@ -10,12 +10,16 @@ It does five things:
 - **Status.** `bf-assist status` lists what needs attention across the project's repositories:
   failed CI runs and their cause, conflicts, unresolved review threads, idle PRs, open PRs that
   are not in the plan, plan items with no PR or owner, local commits on no remote, ETAs that have
-  passed, and old owner requests.
+  passed, and old owner requests. It follows every page of open PRs and review threads, up to
+  500 open PRs in a repository and 1,000 threads on a PR. Past that it reports
+  `INCOMPLETE PR DATA`, and the merge gate blocks a PR it did not read or whose threads it did
+  not finish reading.
 - **Briefs.** Hooks put a short status in front of the agent at session start (a compaction
   starts a new one) and when the status is stale, at most once per 30 minutes in a session.
 - **Gates.** The pre-tool hook blocks `gh run rerun` until the agent logs the cause with
   `bf-assist ack rerun`. It blocks `gh pr merge` when the status is stale or the PR still has
-  blockers, until the agent logs why the merge is safe with `bf-assist ack merge`.
+  blockers, until the agent logs why the merge is safe with `bf-assist ack merge`. A CI run that
+  is still running or queued is a blocker, and so is each failed run on the PR's head.
 - **Records.** The prompt hook saves each owner request, and `bf-assist ask list` shows them. A
   prompt that looks like it holds a secret is not saved. The stop hook blocks a reply that
   promises a completion time until the agent logs it with `bf-assist eta add`.
@@ -109,6 +113,14 @@ Every hook runs `bf-assist hook <event>` and reads the event JSON on stdin. A ho
 the agent's turn: an internal error exits 0 with one line on stderr. Only the pre-tool gate
 blocks, with exit code 2 and the `bf-assist ack` line to run. The stop hook blocks with a
 `decision` of `block`.
+
+The gate reads a shell line as the shell runs it. It checks each command, the commands inside
+`$(...)` and backticks, the text given to `bash -c`, and a script the line runs, one level deep.
+It finds `gh pr merge` and `gh run rerun` when flags come before the subcommand
+(`gh -R owner/repo pr merge 12`) and when `gh` is called by its path. Quoted text that only
+mentions a command passes. When a tool call names its own working directory, as Codex does with
+`workdir`, the gate resolves the repository and scripts from there. It does not follow `eval`, a
+script path held in a variable, or a script that runs another script.
 
 ### Claude Code
 

@@ -16,9 +16,10 @@ inside the project's assist folder (cache, logs it owns). It never pushes, merge
   bf-assist hook <session-start|prompt|pre-tool|post-tool|stop|pre-compact>   (reads hook JSON on stdin)
 
 Project lookup: --project NAME, or the registry entry whose "match" path contains the working
-directory (a hook uses the "cwd" in its JSON). An entry with no "match" is matched by its "repos"
-paths. A folder the registry does not cover is not a project: hooks do nothing there, and commands
-ask for --project. Registry: $BF_ASSIST_REGISTRY, else ~/.config/borrowedfire/assist.json.
+directory (a hook uses the tool call's own "workdir" when its JSON has one, else its "cwd"). An
+entry with no "match" is matched by its "repos" paths. A folder the registry does not cover is not
+a project: hooks do nothing there, and commands ask for --project. Registry: $BF_ASSIST_REGISTRY,
+else ~/.config/borrowedfire/assist.json.
 
 Everything in the assist folder is private (folder 700, files 600) and written whole (temp file,
 then rename). A hook never fails the agent's turn: any internal error exits 0 with one stderr line.
@@ -266,21 +267,66 @@ def slug_of(path):
 
 # ---------------------------------------------------------------- GitHub
 
+THREADS = "reviewThreads(first:100,after:$threads){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{author{login}}}}}"
 PR_QUERY = """
-query($owner:String!,$name:String!){repository(owner:$owner,name:$name){
- pullRequests(states:OPEN,first:50,orderBy:{field:CREATED_AT,direction:DESC}){nodes{
+query($owner:String!,$name:String!,$after:String,$threads:String){repository(owner:$owner,name:$name){
+ pullRequests(states:OPEN,first:50,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{
   number title headRefName headRefOid baseRefName mergeable isDraft updatedAt
   commits(last:1){nodes{commit{statusCheckRollup{state}}}}
-  reviewThreads(first:80){nodes{isResolved comments(first:1){nodes{author{login} body}}}}
- }}}}"""
+  %s
+ }}}}""" % THREADS
+THREAD_QUERY = """
+query($owner:String!,$name:String!,$number:Int!,$threads:String){repository(owner:$owner,name:$name){
+ pullRequest(number:$number){%s}}}""" % THREADS
+MAX_PAGES = 10  # of 50 open PRs, and of 100 review threads on one PR; past that the status says it is incomplete
+
+
+def graphql(query, owner, repo, **more):
+    """One page of a query's connection under the repository, as (nodes, next cursor or None). None when the read failed."""
+    args = ["api", "graphql", "-f", "owner=" + owner, "-f", "name=" + repo, "-f", "query=" + query]
+    for k, v in more.items():
+        if v is not None:
+            args += ["-F" if isinstance(v, int) else "-f", "%s=%s" % (k, v)]
+    try:
+        conn = gh_json(args)["data"]["repository"]
+        conn = conn["pullRequests"] if "pullRequests" in conn else conn["pullRequest"]["reviewThreads"]
+        info = conn["pageInfo"]
+        return list(conn["nodes"]), (info["endCursor"] if info["hasNextPage"] else None)
+    except Exception:
+        return None
 
 
 def open_prs(owner, repo):
-    d = gh_json(["api", "graphql", "-F", "owner=" + owner, "-F", "name=" + repo, "-f", "query=" + PR_QUERY])
-    try:
-        return d["data"]["repository"]["pullRequests"]["nodes"]
-    except Exception:
-        return None
+    """(nodes, complete) for the repo's open PRs, each with all its review threads: every page is followed.
+    complete is False when a page limit was hit or a later page could not be read, and a PR whose own
+    threads stopped short carries "threadsComplete": False. None when the first page could not be read."""
+    nodes, complete, after = [], True, None
+    for _ in range(MAX_PAGES):
+        got = graphql(PR_QUERY, owner, repo, after=after)
+        if got is None:
+            if not nodes:
+                return None
+            complete = False
+            break
+        nodes += got[0]
+        after = got[1]
+        if after is None:
+            break
+    else:
+        complete = False
+    for p in nodes:
+        info = p["reviewThreads"].get("pageInfo") or {}
+        cursor = info.get("endCursor") if info.get("hasNextPage") else None
+        for _ in range(MAX_PAGES - 1):
+            if cursor is None:
+                break
+            got = graphql(THREAD_QUERY, owner, repo, number=p["number"], threads=cursor)
+            if got is None:
+                break
+            p["reviewThreads"]["nodes"] += got[0]
+            cursor = got[1]
+        p["threadsComplete"] = cursor is None
+    return nodes, complete
 
 
 def gh_problem():
@@ -437,7 +483,7 @@ def worktrees(path):
 # ---------------------------------------------------------------- status
 
 def status(cfg):
-    flags, out, data = [], [], {"prs": {}, "runs": {}, "repos": [], "no_pr_data": [], "gh": None, "generated": NOW.isoformat()}
+    flags, out, data = [], [], {"prs": {}, "runs": {}, "repos": [], "no_pr_data": [], "incomplete": [], "gh": None, "generated": NOW.isoformat()}
 
     def flag(kind, text):
         flags.append((kind, text))
@@ -466,12 +512,16 @@ def status(cfg):
         tagf = lambda n, prefix=prefix: ("%s #%d" % (prefix, n)) if prefix else "#%d" % n
         slug = ("%s/%s" % (owner, repo)).lower()
         data["repos"].append(slug)
-        nodes = open_prs(owner, repo)
+        nodes, complete = open_prs(owner, repo) or (None, True)
         if nodes is None:
             data["gh"] = data["gh"] or gh_problem()
             data["no_pr_data"].append(slug)
             flag("GH", "NO PR DATA for %s/%s: %s. Its PRs, reviews and CI are missing below, and the merge gate cannot check them" % (owner, repo, data["gh"]))
             nodes = []
+        if not complete:
+            data["incomplete"].append(slug)
+            flag("GH", "INCOMPLETE PR DATA for %s/%s: only its %d newest open PRs were read (a page limit was hit or a page failed). Older PRs are "
+                       "missing below, and the merge gate cannot check them" % (owner, repo, len(nodes)))
         runs = gh_json(["run", "list", "--repo", "%s/%s" % (owner, repo), "--limit", "40", "--json",
                         "databaseId,status,conclusion,headBranch,headSha,event,createdAt,updatedAt,startedAt,attempt,workflowName"])
         if runs is None:
@@ -500,14 +550,8 @@ def status(cfg):
             head_runs = by_sha.get(p["headRefOid"], [])
             live = [r for r in head_runs if r["status"] != "completed"]
             failed = [r for r in head_runs if r["status"] == "completed" and r["conclusion"] not in ("success", "skipped", "neutral")]
-            if live:
-                r = live[0]
-                m = mins(when(r.get("startedAt") or r["createdAt"]), NOW)
-                ci = "%s %d min%s" % (r["status"].replace("_", " "), m, (" (attempt %d)" % r["attempt"]) if r["attempt"] > 1 else "")
-                if m >= warn_min:
-                    flag("CI", "%s has run or queued %d min (warn at %d): check it is not stuck or about to hit a time limit" % (tag, m, warn_min))
-            elif failed:
-                r = failed[0]
+            notes = []
+            for r in failed:  # every failed run on this head, whether or not another one is still running
                 jobs = attempt_jobs(cfg, owner, repo, r["databaseId"], r["attempt"]) or []
                 bad = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
                 c = classify(cfg, owner, repo, bad[0]) if bad else {"cause": r["conclusion"], "detail": "", "advice": "open the run"}
@@ -517,17 +561,27 @@ def status(cfg):
                     if not prev or classify(cfg, owner, repo, prev[0])["cause"] != c["cause"]:
                         break
                     same += 1
-                ci = "%s%s: %s" % (c["cause"], (" (attempt %d)" % r["attempt"]) if r["attempt"] > 1 else "", c["detail"])
+                note = "%s%s: %s" % (c["cause"], (" (attempt %d)" % r["attempt"]) if r["attempt"] > 1 else "", c["detail"])
                 again = " [%d attempts in a row ended this way: STOP rerunning, fix the cause]" % same if same >= 2 else ""
-                flag("CI", "%s run %s %s%s. %s" % (tag, r["databaseId"], ci, again, "" if again else c.get("advice", "")))
+                flag("CI", "%s run %s %s%s. %s" % (tag, r["databaseId"], note, again, "" if again else c.get("advice", "")))
                 data["runs"][str(r["databaseId"])] = {"pr": tag, "cause": c["cause"], "same": same}
-                blockers.append("CI " + c["cause"])
-            elif ci in ("failure", "error"):
+                notes.append(note)
+                if "CI " + c["cause"] not in blockers:
+                    blockers.append("CI " + c["cause"])
+            if not failed and ci in ("failure", "error"):
                 flag("CI", "%s checks %s: open the run" % (tag, ci))
                 blockers.append("CI " + ci)
-            elif ci in ("no checks", "pending", "expected"):
-                if p["mergeable"] != "CONFLICTING" and ci != "no checks":
-                    blockers.append("CI " + ci)
+                notes.append("checks " + ci)
+            if live:
+                r = live[0]
+                m = mins(when(r.get("startedAt") or r["createdAt"]), NOW)
+                notes.insert(0, "%s %d min%s" % (r["status"].replace("_", " "), m, (" (attempt %d)" % r["attempt"]) if r["attempt"] > 1 else ""))
+                if m >= warn_min:
+                    flag("CI", "%s has run or queued %d min (warn at %d): check it is not stuck or about to hit a time limit" % (tag, m, warn_min))
+                blockers.append("CI still running")
+            elif not failed and ci in ("pending", "expected") and p["mergeable"] != "CONFLICTING":
+                blockers.append("CI " + ci)
+            ci = "; ".join(notes) or ci
             bits.append("ci=" + ci)
             threads = [t for t in p["reviewThreads"]["nodes"] if not t["isResolved"]]
             if threads:
@@ -535,6 +589,11 @@ def status(cfg):
                 bits.append("review: %d unresolved (%s)" % (len(threads), ", ".join(who)))
                 flag("REVIEW", "%s has %d unresolved review thread(s) from %s: fix, answer or defer each" % (tag, len(threads), ", ".join(who)))
                 blockers.append("%d unresolved review threads" % len(threads))
+            if not p.get("threadsComplete", True):
+                seen = len(p["reviewThreads"]["nodes"])
+                bits.append("review: only %d threads read" % seen)
+                flag("REVIEW", "%s has more than the %d review threads read: the rest are unchecked, so read them on GitHub" % (tag, seen))
+                blockers.append("review threads past the first %d unchecked" % seen)
             idle = mins(when(p["updatedAt"]), NOW) // 60
             if idle >= idle_hours:
                 bits.append("idle %d h" % idle)
@@ -607,11 +666,14 @@ def status(cfg):
                 st = (gh_json(["pr", "view", str(n), "--repo", "%s/%s" % hit[0], "--json", "state"], {}) or {}).get("state", "NOT FOUND") if hit else "UNKNOWN REPO"
                 states.append("%s %s" % (tag, st))
                 gap = gap or st != "MERGED"
+        merged = any(s.endswith(" MERGED") for s in states)
         for b in it["branches"]:
             hit = [(pf, head_of[pf][b]) for pf in head_of if b in head_of[pf]]
-            if hit:
+            if hit and hit[0] in it["refs"]:
+                pass  # the item already names the branch's PR
+            elif hit:
                 states.append("branch %s has a PR now (#%d): write the number in the plan" % (b, hit[0][1]))
-            else:
+            elif not it["done"] and not merged:  # a finished item may keep the branch it was built on
                 states.append("branch %s: NO PR YET" % b)
                 gap = True
         if it["done"]:
@@ -670,7 +732,7 @@ def status(cfg):
     rank = {"GH": 0, "PLAN": 1, "CI": 2, "CONFLICT": 3, "REVIEW": 4, "UNPUSHED": 5, "ETA": 6, "ASKS": 7, "SESSION": 8, "IDLE": 9}
     flags.sort(key=lambda f: rank.get(f[0], 99))
     out.append("STATUS %s  %s (%s)   plan: %s%s" % (cfg["name"], NOW.strftime("%Y-%m-%d %H:%MZ"), owner_time(NOW, cfg), cfg["plan"].replace(HOME, "~"),
-                                                  ("   ** NO PR DATA: %s **" % data["gh"]) if data["no_pr_data"] else ""))
+                                                  ("   ** NO PR DATA: %s **" % data["gh"]) if data["no_pr_data"] else "   ** INCOMPLETE PR DATA **" if data["incomplete"] else ""))
     out.append("ATTENTION (%d)%s" % (len(flags), "" if flags else ": nothing"))
     out += ["  ! %-8s %s" % f for f in flags]
     only = list(out)
@@ -771,13 +833,85 @@ def brief(cfg, max_lines=18):
 
 # ---------------------------------------------------------------- reading a shell command
 
+HEREDOC = re.compile(r"<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|(\\?)([\w.-]+))")  # tabs, 'delim', "delim", backslash, delim
+
+
+def heredoc_end(cmd, i, delim, tabs):
+    """Index after the heredoc body that starts at i: just past its delimiter line."""
+    n = len(cmd)
+    while i < n:
+        j = cmd.find("\n", i)
+        j = n if j < 0 else j
+        line, i = cmd[i:j], j + 1
+        if (line.lstrip("\t") if tabs else line) == delim:
+            break
+    return i
+
+
+def sub_end(cmd, i):
+    """Index of the ")" that closes the "$(" whose "(" is at i, or of the "`" that closes the one at i
+    (len(cmd) when it never closes). Quotes, escapes and heredoc bodies inside are stepped over."""
+    n, tick = len(cmd), cmd[i] == "`"
+    depth, j, docs = 0, i + 1 if tick else i, []
+    while j < n:
+        c = cmd[j]
+        if c == "\\":
+            j += 2
+            continue
+        if tick:
+            if c == "`":
+                return j
+        elif c == "\n" and docs:
+            j += 1
+            while docs:
+                j = heredoc_end(cmd, j, *docs.pop(0))
+            continue
+        elif cmd.startswith("<<", j) and not cmd.startswith("<<<", j) and HEREDOC.match(cmd, j):
+            m = HEREDOC.match(cmd, j)
+            docs.append((m.group(2) or m.group(3) or m.group(5) or "", bool(m.group(1))))
+            j = m.end()
+            continue
+        elif c == "'":
+            k = cmd.find("'", j + 1)
+            j = n if k < 0 else k
+        elif c == '"':
+            j += 1
+            while j < n and cmd[j] != '"':
+                if cmd[j] == "\\":
+                    j += 1
+                elif cmd.startswith("$(", j):
+                    j = sub_end(cmd, j + 1)
+                elif cmd[j] == "`":
+                    j = sub_end(cmd, j)
+                j += 1
+        elif c == "`":
+            j = sub_end(cmd, j)
+        else:
+            depth += (c == "(") - (c == ")")
+            if depth == 0:
+                return j
+        j += 1
+    return n
+
+
 def shell_segments(cmd, written=None):
     """The simple commands in a shell line, each a list of words. Splits at ; & | ( ) and newlines that
-    are outside quotes. Quoted text, $(...) and `...` stay inside their word, comments and heredoc bodies
-    are dropped: so text that only mentions a command (a commit message, a grep, a file being written) is
-    never a command here. written, if given, collects {file: text} for heredocs redirected to a file."""
-    segs, words, cur, has, pending, bodies = [], [], [], False, [], []
+    are outside quotes. Quoted text stays inside its word, comments and heredoc bodies are dropped: so
+    text that only mentions a command (a commit message, a grep, a file being written) is never a command
+    here. A command substitution, $(...) or `...`, stays in its word too, and the commands inside it come
+    just before the command that holds it, because the shell runs them: outside quotes, inside double
+    quotes and in a heredoc whose delimiter is not quoted. written, if given, collects {file: text} for
+    heredocs redirected to a file."""
+    segs, words, cur, has, pending, bodies, subs = [], [], [], False, [], [], []
     i, n = 0, len(cmd)
+
+    def substitution(at, seg=None):
+        """Note the substitution that opens at `at`; give its whole text and the index after it."""
+        tick = cmd[at] == "`"
+        j = sub_end(cmd, at if tick else at + 1)
+        inner = cmd[at + 1:j].replace("\\`", "`") if tick else cmd[at + 2:j]  # \` inside `...` opens a nested one
+        subs.append((len(segs) if seg is None else seg, inner))
+        return cmd[at:j + 1], j + 1
 
     def end_word():
         nonlocal cur, has
@@ -807,43 +941,40 @@ def shell_segments(cmd, written=None):
         elif c == '"':
             j = i + 1
             while j < n and cmd[j] != '"':
+                if cmd.startswith("$(", j) or cmd[j] == "`":
+                    text, j = substitution(j)
+                    cur.append(text)
+                    continue
                 if cmd[j] == "\\" and j + 1 < n:
                     j += 1
                 cur.append(cmd[j])
                 j += 1
             has, i = True, j + 1
-        elif c == "$" and cmd[i + 1:i + 2] == "(":
-            depth, j = 0, i + 1
-            while j < n:
-                depth += (cmd[j] == "(") - (cmd[j] == ")")
-                if depth == 0:
-                    break
-                j += 1
-            cur.append(cmd[i:j + 1])
-            has, i = True, j + 1
-        elif c == "`":
-            j = cmd.find("`", i + 1)
-            j = n if j < 0 else j
-            cur.append(cmd[i:j + 1])
-            has, i = True, j + 1
-        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and re.match(r"<<-?\s*(?:'[^']*'|\"[^\"]*\"|\\?[\w.-]+)", cmd[i:]):
-            m = re.match(r"<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([\w.-]+))", cmd[i:])
+        elif c == "`" or (c == "$" and cmd[i + 1:i + 2] == "("):
+            text, i = substitution(i)
+            cur.append(text)
+            has = True
+        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and HEREDOC.match(cmd, i):
+            m = HEREDOC.match(cmd, i)
             end_word()
-            pending.append((m.group(2) or m.group(3) or m.group(4) or "", bool(m.group(1)), len(segs)))
-            i += m.end()
+            plain = m.group(2) is None and m.group(3) is None and not m.group(4)  # an unquoted delimiter: the shell expands the body
+            pending.append((m.group(2) or m.group(3) or m.group(5) or "", bool(m.group(1)), len(segs), plain))
+            i = m.end()
         elif c == "\n":
             end_seg()
             i += 1
             while pending:  # the lines up to each delimiter are file content, not commands
-                delim, tabs, seg = pending.pop(0)
-                start = i
-                while i < n:
-                    j = cmd.find("\n", i)
-                    j = n if j < 0 else j
-                    line, i = cmd[i:j], j + 1
-                    if (line.lstrip("\t") if tabs else line) == delim:
-                        break
+                delim, tabs, seg, plain = pending.pop(0)
+                start = k = i
+                i = heredoc_end(cmd, i, delim, tabs)
                 bodies.append((seg, cmd[start:i]))
+                while plain and k < min(i, n):
+                    if cmd[k] == "\\":
+                        k += 2
+                    elif cmd.startswith("$(", k) or cmd[k] == "`":
+                        k = substitution(k, seg)[1]
+                    else:
+                        k += 1
         elif c in ";&|()":
             end_seg()
             i += 1
@@ -863,7 +994,15 @@ def shell_segments(cmd, written=None):
             target = w[k + 1] if x in (">", ">>", "tee") and k + 1 < len(w) else x.lstrip(">") if x.startswith(">") and len(x.lstrip(">")) else None
             if target and not target.startswith("-"):
                 written[target] = body
-    return segs
+    if not subs:
+        return segs
+    out = []
+    for k in range(len(segs) + 1):
+        for at, text in subs:
+            if at == k:
+                out += shell_segments(text)
+        out += segs[k:k + 1]
+    return out
 
 
 def all_segments(cmd, cwd):
@@ -931,14 +1070,35 @@ def command_words(words):
     return env, words[i:]
 
 
+def gh_command(argv):
+    """argv, or for a gh merge or rerun the same call with its command words first: `gh -R o/r pr merge 12`
+    and `/usr/local/bin/gh pr -R o/r merge 12` both read as `gh pr merge -R o/r 12`. gh takes inherited
+    flags anywhere, and before the subcommand a flag without `=` takes the next word as its value."""
+    if not argv or os.path.basename(argv[0]) != "gh":
+        return argv
+    names, flags, i = [], [], 1
+    while i < len(argv) and len(names) < 2 and argv[i] != "--":
+        a = argv[i]
+        if a.startswith("-") and len(a) > 1:
+            flags.append(a)
+            if "=" not in a and a not in ("--help", "-h", "--version") and (a.startswith("--") or len(a) == 2) and i + 1 < len(argv):
+                flags.append(argv[i + 1])
+                i += 1
+        else:
+            names.append(a)
+        i += 1
+    return ["gh"] + names + flags + argv[i:] if names in (["pr", "merge"], ["run", "rerun"]) else argv
+
+
 def candidates(words):
     """The command itself, and the one after `--` when a runner carries it (mac-build-lock run x -- cmd)."""
     env, argv = command_words(words)
+    argv = gh_command(argv)
     out = [(env, argv)] if argv else []
     if argv and "--" in argv and argv[0] not in ("gh", "git"):
         env2, argv2 = command_words(argv[argv.index("--") + 1:])
         if argv2:
-            out.append((dict(env, **env2), argv2))
+            out.append((dict(env, **env2), gh_command(argv2)))
     return out
 
 
@@ -1216,13 +1376,22 @@ def hook(cfg, event, inp):
     return 0
 
 
+def tool_cwd(inp):
+    """Where a tool call runs: the directory the call itself names (Codex sends tool_input.workdir), read
+    against the session's cwd when it is relative, else the session's cwd."""
+    tin = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
+    base = expand(inp["cwd"] if isinstance(inp.get("cwd"), str) and inp["cwd"] else os.getcwd())
+    own = next((tin[k] for k in ("workdir", "cwd") if isinstance(tin.get(k), str) and tin[k]), None)
+    return expand(os.path.join(base, os.path.expanduser(own))) if own else base
+
+
 def pre_tool(cfg, inp):
     state = cfg["state"]
     tin = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
     raw = tin.get("command", tin.get("cmd"))
     cmd = shlex.join(str(x) for x in raw) if isinstance(raw, list) else raw if isinstance(raw, str) else ""  # argv keeps its quoting
     tool = inp.get("tool_name") or ""
-    cwd = expand(inp.get("cwd") or os.getcwd())
+    cwd = tool_cwd(inp)
     if raw is not None:  # which shape each agent tool sends, by name and type only: never the content
         shape = "%s | command is %s | tool_input keys: %s | event keys: %s" % (tool, type(raw).__name__, ",".join(sorted(tin)), ",".join(sorted(inp)))
         seen_p = os.path.join(state, ".cache", "hook-shapes.json")
@@ -1308,6 +1477,10 @@ def pre_tool(cfg, inp):
                                  "If the owner's rules allow merging without the check:\n  %s\n" % (data.get("gh") or "GitHub could not be read", where, how))
                 return 2
             hits = [v for k, v in prs.items() if num and k.endswith("#" + num) and (not repo or k.lower().startswith(repo + "#"))]
+            if not hits and ((repo in (data.get("incomplete") or [])) if repo else data.get("incomplete")):
+                sys.stderr.write("Blocked by bf-assist: the last status has INCOMPLETE PR DATA (not every open PR was read), and %s is not among those it "
+                                 "read, so it cannot be checked. Read the PR on GitHub. If the owner's rules allow merging without the check:\n  %s\n" % (where, how))
+                return 2
             blockers = sorted({b for v in hits for b in v["blockers"]})
             if blockers:
                 sys.stderr.write("Blocked by bf-assist: %s still has: %s. Clear them. If the owner's rules allow merging anyway:\n  %s\n" % (where, "; ".join(blockers), how))
@@ -1344,7 +1517,8 @@ def hook_main(name, event):
                          ("stopHookActive", "stop_hook_active"), ("lastAssistantMessage", "last_assistant_message"), ("agentId", "agent_id")):
         if snake not in inp and camel in inp:  # Grok sends camelCase, with most snake_case names beside it
             inp[snake] = inp[camel]
-    cfg = load_project(name, cwd=inp.get("cwd") if isinstance(inp.get("cwd"), str) else None)
+    # the project is the one the tool call runs in; a call sent somewhere unregistered still belongs to the session's project
+    cfg = load_project(name, cwd=tool_cwd(inp)) or load_project(name, cwd=inp.get("cwd") if isinstance(inp.get("cwd"), str) else None)
     if cfg is None:
         return 0  # hooks act only in folders the registry names
     return hook(cfg, event, inp)
@@ -1447,7 +1621,7 @@ def main():
                 k, age // 60, ("%d done, %d open, %d gaps" % (plan["done"], plan["open"], plan["gap"])) if plan else "NONE",
                 ", ".join("%s×%d" % kv for kv in sorted(kinds.items())) or "none",
                 owner_time(etas[-1][1], c) + (" (moved %+.1f h)" % ((etas[-1][1] - etas[0][1]).total_seconds() / 3600) if len(etas) > 1 else "") if etas else "none logged",
-                " | NO PR DATA" if d.get("no_pr_data") else ""))
+                " | NO PR DATA" if d.get("no_pr_data") else " | INCOMPLETE PR DATA" if d.get("incomplete") else ""))
         if problem:
             print("registry %s %s" % (reg_path, problem))
         return 0
