@@ -137,6 +137,13 @@ Tool output is the transcript. Whatever a command prints, the model reads and th
 The guard cannot see through scripts, interpreters, or names built at run time. The redactor and
 the doctrine rule cover what it cannot parse.
 
+### Plan assist
+
+[`tools/bf-assist`](docs/bf-assist.md) keeps an agent on its project's plan in Claude Code, Codex
+and Grok. Hooks brief the agent on open PRs, CI failures and plan gaps, hold CI reruns and merges
+until the agent names a cause, and record owner requests and ETAs. Link `~/.local/bin/bf-assist`
+to the synced copy so each reviewed update reaches it.
+
 The shared rules every agent follows — brain sync protocol, capture triggers, safety rails, tier
 routing — live in [`doctrine/DOCTRINE.md`](doctrine/DOCTRINE.md), installed into every harness's
 context file. The high-risk denylist (always owner-gated) is defined once in
@@ -171,6 +178,7 @@ skills/            21 SKILL.md skills (+ agents/openai.yaml metadata, references
 agents/            Claude Code agent definitions install.sh copies to ~/.claude/agents
 doctrine/          the managed context block install.sh distributes
 guard/             secret guard hooks and bf-secret, installed to ~/.local/share/borrowedfire/guard
+tools/bf-assist    plan, CI and merge checks for agent hooks (docs/bf-assist.md)
 prometheus-template/  starting tree for your private brain repo
 install.sh         manifest-owned cross-harness installer
 tools/skill-lint.sh   lint (also install.sh's local preflight)
