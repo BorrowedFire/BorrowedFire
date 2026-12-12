@@ -344,6 +344,89 @@ def discovered_harnesses(config):
     return found
 
 
+def instruction_bytes(root, relative):
+    path = root / relative
+    if any((root / parent).is_symlink() for parent in relative.parents) or path.is_symlink():
+        raise Blocked('Private instruction uses a symlink: ' + str(relative))
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise Blocked('Private instruction must be a regular, unshared file: ' + str(relative))
+    return path.read_bytes()
+
+
+def private_instructions(config, brain, revision, head, approved):
+    """Only this host can select destinations. The synchronized brain supplies their bytes."""
+    entries = config.get('private_instructions', {})
+    if not isinstance(entries, dict):
+        raise Blocked('Private instructions must map paths to original SHA-256 hashes')
+    if not entries:
+        return []
+    repo = config['source']
+    shared = {s.casefold() for rev in {head, approved}
+              for s in git(repo, 'ls-tree', '-z', '--name-only', rev + ':skills').split('\0')}
+    algorithm = git(brain, 'rev-parse', '--show-object-format')
+
+    def blob(data):
+        return hashlib.new(algorithm, b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+
+    planned = []
+    for name, original in entries.items():
+        if not re.fullmatch(r'(?:claude|codex)/(?:commands/[a-z0-9][a-z0-9_-]*\.md|skills/[a-z0-9][a-z0-9_-]*/SKILL\.md)', name):
+            raise Blocked('Invalid private instruction path')
+        if not isinstance(original, str) or not re.fullmatch('[0-9a-f]{64}', original):
+            raise Blocked('Invalid original instruction SHA-256')
+        target = Path('.' + name)
+        harness, kind, item = target.parts[:3]
+        skills = Path.home() / harness / 'skills'
+        if not any(skills == Path(h['skills']) for h in config['harnesses']):
+            raise Blocked('Private instruction needs an enrolled harness: ' + name)
+        if kind == 'skills' and item in shared:
+            raise Blocked('Private instruction conflicts with a shared skill: ' + name)
+        source = Path('config/private-skills') / name
+        content = instruction_bytes(brain, source)
+        if not content or git(brain, 'ls-tree', revision, '--', str(source)) != (
+                '100644 blob ' + blob(content) + '\t' + str(source)):
+            raise Blocked('Private instruction differs from the synchronized commit: ' + name)
+        current = instruction_bytes(Path.home(), target)
+        if current is not None and current != content and hashlib.sha256(current).hexdigest() != original:
+            # As with global context, only published history for this exact path can authorize a refresh.
+            expected = '100644 blob ' + blob(current) + '\t' + str(source)
+            history = git(brain, 'rev-list', revision, '--', str(source)).splitlines()
+            if not any(git(brain, 'ls-tree', commit, '--', str(source)) == expected for commit in history):
+                raise Blocked('Private instruction has local changes; left untouched: ' + name)
+        planned.append((target, current, content))
+    return planned
+
+
+def install_instructions(planned):
+    home = Path.home()
+    for relative, before, content in planned:
+        if before == content:
+            continue
+        target = home / relative
+        if instruction_bytes(home, relative) != before:
+            raise Blocked('Private instruction changed during update: ' + str(relative))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as staged:
+            try:
+                staged.write(content)
+                staged.close()
+                if instruction_bytes(home, relative) != before:
+                    raise Blocked('Private instruction changed during update: ' + str(relative))
+                if before is None:
+                    os.link(staged.name, target)
+                else:
+                    os.replace(staged.name, target)
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
+    for relative, _, content in planned:
+        if instruction_bytes(home, relative) != content:
+            raise Blocked('Private instruction verification failed: ' + str(relative))
+
+
 def sync_source(config, brain, prior, brain_revision=None):
     repo = Path(config['source'])
     if discovered_harnesses(config) != config['harnesses']:
@@ -357,11 +440,11 @@ def sync_source(config, brain, prior, brain_revision=None):
         raise Blocked('Source is not on main; left untouched')
     head = git(repo, 'rev-parse', 'HEAD')
     verify_source(repo, head)
-    approved = release_record(brain, brain_revision)
+    revision = brain_revision or git(brain, 'rev-parse', 'HEAD')
+    approved = release_record(brain, revision)
     contexts = None
     private = []
     if config.get('private_context'):
-        revision = brain_revision or git(brain, 'rev-parse', 'HEAD')
         targets = config.get('private_context_targets', [h['context'] for h in config['harnesses']])
         if not isinstance(targets, list) or not targets or any(
                 target not in [h['context'] for h in config['harnesses']] for target in targets):
@@ -384,6 +467,7 @@ def sync_source(config, brain, prior, brain_revision=None):
         raise Blocked('Approved revision is not in published main')
     if not ancestor(repo, head, approved):
         raise Blocked('Installed source has local or newer commits; reconciliation required')
+    planned = private_instructions(config, brain, revision, head, approved)
     if head == approved and prior.get('revision') == approved and prior.get('status') == 'current' and not context_changed:
         verify_install(repo, config['harnesses'], contexts)
     else:
@@ -413,8 +497,14 @@ def sync_source(config, brain, prior, brain_revision=None):
         verify_source(repo, approved)
         verify_install(repo, config['harnesses'], {path: versions[:1] for path, versions in contexts.items()}
                        if contexts is not None else None)
-    return {'status': 'current', 'revision': approved, 'upstream_revision': latest,
-            'awaiting_review': latest != approved}
+    result = {'status': 'current', 'revision': approved, 'upstream_revision': latest,
+              'awaiting_review': latest != approved}
+    if planned:
+        if git(brain, 'rev-parse', 'HEAD') != revision:
+            raise Blocked('Brain changed during instruction installation')
+        install_instructions(planned)
+        result['private_instructions'] = len(planned)
+    return result
 
 def write_json(path, data):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix='.status-')

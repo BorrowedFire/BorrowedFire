@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Protect memory edits and prevent unreviewed or divergent software installation."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -72,7 +73,7 @@ class SyncTests(unittest.TestCase):
         self.git(self.brain, 'commit', '--allow-empty', '-m', 'release record')
 
     def private_fixture(self):
-        context = self.root / 'installed/AGENTS.md'
+        context = self.root / '.codex/AGENTS.md'
         context.parent.mkdir()
         skills = context.parent / 'skills'
         shutil.copytree(self.clone / 'skills', skills)
@@ -113,6 +114,85 @@ class SyncTests(unittest.TestCase):
         self.git(self.brain, 'commit', '-m', 'private instructions ' + label)
         return body
 
+    def instruction_fixture(self):
+        self.private_fixture()
+        home = patch.object(Path, 'home', return_value=self.root)
+        home.start()
+        self.addCleanup(home.stop)
+        names = ['codex/commands/check.md', 'codex/skills/local/SKILL.md']
+        original = hashlib.sha256(b'original').hexdigest()
+        self.config['private_instructions'] = dict.fromkeys(names, original)
+        self.prior = {'status': 'current', 'revision': self.target}
+        self.sources = [self.brain / 'config/private-skills' / name for name in names]
+        for source in self.sources:
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b'---\nname: example\n---\nExact bytes\r\n\n')
+        self.git(self.brain, 'add', 'config/private-skills')
+        self.git(self.brain, 'commit', '-m', 'publish instructions')
+        return [self.root / ('.' + name) for name in names]
+
+    def test_instruction_restore_update_and_repeat_without_shared_reinstall(self):
+        command, skill = self.instruction_fixture()
+        result = sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(result['private_instructions'], 2)
+        self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
+        inode = command.stat().st_ino
+        other = skill.parent / 'reference.md'
+        other.write_text('keep')
+        skill.write_bytes(b'original')
+        sync.sync_source(self.config, self.brain, result)
+        self.assertEqual(skill.read_bytes(), self.sources[1].read_bytes())
+        self.assertEqual(command.stat().st_ino, inode)
+        self.sources[1].write_bytes(b'next version')
+        self.git(self.brain, 'commit', '-am', 'update only one private instruction')
+        sync.sync_source(self.config, self.brain, result)
+        self.assertEqual(skill.read_bytes(), b'next version')
+        self.assertEqual(other.read_text(), 'keep')
+        self.assertFalse((self.root / '.codex/installs').exists())
+
+    def test_instruction_edit_blocks_batch_before_release_or_file_writes(self):
+        command, skill = self.instruction_fixture()
+        skill.parent.mkdir()
+        skill.write_bytes(b'owner edit')
+        self.record(self.advance())
+        self.prior['private_instructions'] = 2
+        with self.assertRaisesRegex(sync.Blocked, 'local changes'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(self.git(self.clone, 'rev-parse', 'HEAD'), self.target)
+        self.assertFalse(command.exists())
+        self.assertEqual(skill.read_bytes(), b'owner edit')
+
+    def test_instruction_enrollment_rejects_redirects_and_collisions(self):
+        command, skill = self.instruction_fixture()
+        sources = self.config['private_instructions']
+        for path in ['codex/commands/../check.md', 'claude/commands/check.md',
+                     'codex/skills/demo/SKILL.md', 'codex/hooks.json']:
+            with self.subTest(path=path):
+                self.config['private_instructions'] = {path: '0' * 64}
+                with self.assertRaises(sync.Blocked):
+                    sync.sync_source(self.config, self.brain, self.prior)
+        self.config['private_instructions'] = sources
+        skill.parent.symlink_to(self.root)
+        with self.assertRaisesRegex(sync.Blocked, 'symlink'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+        self.assertFalse((self.root / 'SKILL.md').exists())
+        skill.parent.unlink()
+        self.sources[0].write_text('uncommitted')
+        with self.assertRaisesRegex(sync.Blocked, 'synchronized commit'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+
+    def test_instruction_change_during_install_is_preserved(self):
+        command, _ = self.instruction_fixture()
+        planned = sync.private_instructions(self.config, self.brain, self.git(self.brain, 'rev-parse', 'HEAD'),
+                                            self.target, self.target)
+        command.parent.mkdir()
+        command.write_bytes(b'edited while installing')
+        with self.assertRaisesRegex(sync.Blocked, 'changed during update'):
+            sync.install_instructions(planned)
+        self.assertEqual(command.read_bytes(), b'edited while installing')
+
     def test_scheduler_reinstallation_preserves_private_enrollment(self):
         home = self.root / 'home'
         (home / '.codex').mkdir(parents=True)
@@ -127,6 +207,7 @@ class SyncTests(unittest.TestCase):
             config = json.loads(path.read_text())
             config['private_context'] = 'config/agent-instructions.md'
             config['private_context_targets'] = [str(home / '.codex/AGENTS.md')]
+            config['private_instructions'] = {'codex/commands/check.md': '0' * 64}
             config['ci_lint_root'] = str(home / 'Developer')
             path.write_text(json.dumps(config))
             self.command(*args, '--interval', '600')

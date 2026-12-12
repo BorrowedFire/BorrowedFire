@@ -280,3 +280,22 @@ unknown local edits, including edits outside the managed block. A private-file c
 installation even when the reviewed software revision is unchanged. Status files cannot authorize
 instructions, and private contents are never copied into the public source checkout. Existing
 relative context symlinks survive atomic installation.
+
+### Private commands and skill files
+
+To enroll individual files on one host, add a `private_instructions` object to its existing
+updater config. Each key selects one file relative to `config/private-skills/` in the private
+brain. Each value is the SHA-256 of the unmodified file the host may encounter after a package
+update. Use the hash of the approved copy if there is no separate original.
+
+For example, `claude/commands/check.md` installs at `~/.claude/commands/check.md` and
+`codex/skills/<name>/SKILL.md` at `~/.codex/skills/<name>/SKILL.md`. Both layouts support enrolled
+Claude and Codex home directories. Use lowercase letters, digits, underscores and hyphens for
+names, starting with a letter or digit. Shared skill names are reserved.
+
+Commit and publish the reviewed private files before enabling the mapping. Every session check
+verifies their exact bytes, even when the software is current. It restores missing files and
+updates recognized originals or earlier published copies of the same file. Unknown edits, links
+and missing private sources block the update. The updater leaves sibling resources alone.
+A successful check reports the verified file count under `borrowedfire.private_instructions`.
+Remove a key to stop managing that file. The installed copy stays in place.
