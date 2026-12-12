@@ -101,7 +101,6 @@ broken, not obeyed.
 18. **Decorative emojis.** Remove emoji used as decoration in headings and bullets. An emoji that
     carries a defined status meaning in an established template (a warning marker, a pass or fail
     glyph) is not decoration. Leave it.
-19. **Curly quotes.** Replace with straight quotes.
 
 ### Communication artifacts
 

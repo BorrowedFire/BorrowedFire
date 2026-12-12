@@ -298,9 +298,10 @@ config change — is not a completed digest and does not reset any digest-cadenc
 
 Hybrid search, cheapest first:
 
-1. **Freshness:** if a remote exists and the last sync is over an hour old, run
-   `git pull --ff-only` first — recall never writes, so fast-forward is always safe. If the pull
-   fails (offline), answer anyway and say the brain may be stale.
+1. **Freshness:** For read-only requests, search the local snapshot without syncing.
+   If a remote exists and the last sync is over an hour old, run `git pull --ff-only` only when
+   sync is authorized and the checkout is clean. If refresh is blocked or fails, report why and
+   flag possible staleness. Use the local snapshot only when safe. Respect sign-in and integrity stops.
 2. **Slug/filename match** — `ls`/`fd` on the type directory.
 3. **Frontmatter and tag match** — `rg -l 'tags:.*<tag>'`.
 4. **Full-text** — `rg -i '<terms>'` across the brain root.

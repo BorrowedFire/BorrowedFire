@@ -64,8 +64,8 @@ When the requested audit needs the full artifact set, create or update:
 - `<audit-dir>/defects.md` - defects with severity, repro, evidence, status, fix commit if any, and regression result.
 - `<audit-dir>/coverage-summary.md` - confidence, what was proven, what was not proven, residual risks, and next decisions.
 
-**Artifact policy:** commit repository artifacts only when the request or existing repository
-convention calls for it. A request to inspect and report does not itself require a commit or PR.
+**Artifact policy:** Commit artifacts or open a PR only with authorization for that action.
+An audit request or repository convention alone grants neither.
 Use the selected output form throughout the loop. Keep the evidence categories in the focused
 report, or use their corresponding files above for a reusable audit.
 
@@ -159,20 +159,19 @@ Allowed without another ask when `--fix-safe` is active and `--no-fix` is not:
 - Test fixes, obvious null/error handling, broken links/routes, validation gaps, copy typos,
   small UI state bugs, narrow regressions with clear evidence.
 
-Stop and ask with a decision-ready brief before:
-
-- Product behavior choices, anything on `land`'s denylist (`references/denylist.md`), broad
-  refactors, or fixes that grow past the audit scope.
+For product behavior choices, items on `land`'s denylist (`../land/references/denylist.md`), broad
+refactors or out-of-scope fixes, pause the affected work. Request any missing decision or
+authorization with a decision-ready brief. Continue independent checks within the audit limits.
 
 ## Stopping Rules
 
-Stop the loop and report when any of these happens:
+If the same failure recurs after a genuine fix attempt, stop retrying that fix and record it.
+When a credential, device, external system or decision is missing, mark the affected check as
+untested and explain why. Finish independent checks within the existing limits.
 
-- All scoped matrix rows have evidence or explicit "not tested" reasons.
-- P0/P1 defects are fixed or decision-ready, and remaining P2/P3 work is logged.
-- `--max-defects` or `--max-passes` is reached.
-- Required credentials, devices, external systems, or owner decisions are missing.
-- The same failure recurs after a genuine fix attempt.
+Stop the loop at `--max-defects` or `--max-passes`, when all remaining work is blocked, or when
+all scoped checks have evidence or explicit reasons for missing evidence and permitted fixes are
+complete or decision-ready. Report outstanding P0/P1 decisions and log remaining P2/P3 defects.
 
 Never claim "complete" for untested surfaces. Say "scoped audit complete" and name the scope.
 

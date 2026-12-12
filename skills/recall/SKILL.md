@@ -13,17 +13,16 @@ exists: look first.
 
 ## Rules
 
-- **Freshen first** (schema §Retrieval): if a remote exists and the last sync is stale,
-  `git pull --ff-only` before searching — recall never writes, so fast-forward is always safe. If
-  the pull fails (offline), answer anyway and say the brain may be stale.
+- **Freshness:** Follow the retrieval rule in `../remember/references/brain-schema.md`.
+  For read-only requests, search the local snapshot and report that upstream freshness is unverified.
 - **Cite pages.** Every claim sourced from the brain names its page path; quote the dated log line
   when the timeline matters.
 - **Separate memory from inference.** "The brain says X (page); I'd additionally guess Y" — never
   blend the two silently.
 - **Report gaps honestly.** If the brain has nothing (or only stale/`needs-review` pages), say so;
   offer a `remember` capture to fill the gap rather than fabricating.
-- **Read-only.** Recall never edits pages. Contradictions or duplicates found while searching are
-  reported and left for `digest` (offer to run it).
+- **Page edits.** Do not author page changes during lookup. If a pull advances HEAD, report that
+  the local checkout was updated. Report contradictions or duplicates and offer to run `digest`.
 
 ## Flow
 
