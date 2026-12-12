@@ -402,6 +402,7 @@ def private_instructions(config, brain, revision, head, approved):
         if not content or git(brain, 'ls-tree', revision, '--', str(source)) != (
                 '100644 blob ' + blob(content) + '\t' + str(source)):
             raise Blocked('Private instruction differs from the synchronized commit: ' + name)
+        check_pending_instruction(root, target)
         current = instruction_bytes(root, target)
         if current is not None and current != content and hashlib.sha256(current).hexdigest() != original:
             # As with global context, only published history for this exact path can authorize a refresh.
@@ -455,7 +456,7 @@ def retained_instructions(config, errors=None):
             root = root.resolve(strict=True)
             with instruction_directory(root, RECOVERY) as folder:
                 for name in os.listdir(folder):
-                    if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous', name):
+                    if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous|[a-f0-9]{64}\.pending', name):
                         paths.add(str(root / RECOVERY / name))
         except FileNotFoundError:
             continue
@@ -527,6 +528,21 @@ def ensure_instruction_parents(root, relative, home, folder):
             raise
 
 
+def pending_name(relative):
+    return hashlib.sha256(str(relative).encode()).hexdigest() + '.pending'
+
+
+def check_pending_instruction(root, relative):
+    # A missing destination may be a failed rollback, even after status.json is lost.
+    pending = pending_name(relative)
+    try:
+        with instruction_directory(root, RECOVERY) as folder:
+            os.stat(pending, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise Blocked(f'Reconcile {root / relative} with pending file at {root / RECOVERY / pending}')
+
+
 def backup_name(folder, relative):
     label = '+'.join(relative.parts)
     suffix = '.' + uuid.uuid4().hex + '.previous'
@@ -535,18 +551,18 @@ def backup_name(folder, relative):
     return label + suffix
 
 
-def claim_instruction(folder, home, relative, previous):
+def claim_instruction(folder, home, relative, pending):
     # A directory cannot be renamed over a regular file, even if swapped in at rename time.
-    os.close(os.open(previous, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
+    os.close(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
     try:
-        move_instruction(relative, previous, src_dir_fd=home, dst_dir_fd=folder, replace=True)
+        move_instruction(relative, pending, src_dir_fd=home, dst_dir_fd=folder, replace=True)
     except (OSError, Blocked):
-        os.unlink(previous, dir_fd=folder)
+        os.unlink(pending, dir_fd=folder)
         raise
     # No-follow prevents traversal, but the source leaf itself can be a symlink.
-    info = os.stat(previous, dir_fd=folder, follow_symlinks=False)
+    info = os.stat(pending, dir_fd=folder, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        move_instruction(previous, relative, src_dir_fd=folder, dst_dir_fd=home)
+        move_instruction(pending, relative, src_dir_fd=folder, dst_dir_fd=home)
         raise Blocked('Private instruction changed type during update: ' + str(relative))
 
 
@@ -566,6 +582,17 @@ def staged_instruction(folder, data):
             pass  # Published by exclusive rename.
 
 
+def finish_instruction(folder, root, relative, original, installed):
+    # The pending file IS the claimed inode. A crash or failure before this
+    # final rename leaves a durable recovery obligation without another write.
+    pending = pending_name(relative)
+    if instruction_bytes(root, relative) != installed or read_instruction(folder, pending) != original:
+        raise Blocked('Concurrent edit retained for reconciliation at ' + str(root / RECOVERY / pending))
+    previous = Path(backup_name(folder, relative))
+    move_instruction(pending, previous, src_dir_fd=folder, dst_dir_fd=folder)
+    return str(root / RECOVERY / previous)
+
+
 def install_instructions(planned):
     backups = {}
     for root, relative, before, content in planned:
@@ -580,25 +607,23 @@ def install_instructions(planned):
                 if before is None:
                     move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
                     continue
-                previous = backup_name(folder, relative)
-                location = str(root / RECOVERY / previous)
-                claim_instruction(folder, home, relative, previous)
+                pending = pending_name(relative)
+                claim_instruction(folder, home, relative, pending)
                 try:
-                    if read_instruction(folder, previous) != before:
+                    if read_instruction(folder, pending) != before:
                         raise Blocked('Private instruction changed during update: ' + str(target))
                     move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
                 except (OSError, Blocked):
                     # Restore a separate copy. A competing save may replace it immediately.
-                    # The original inode must survive both successful and failed rollback.
                     try:
-                        with staged_instruction(folder, read_instruction(folder, previous)) as restore:
+                        saved = read_instruction(folder, pending)
+                        with staged_instruction(folder, saved) as restore:
                             move_instruction(restore, relative, src_dir_fd=folder, dst_dir_fd=home)
+                        finish_instruction(folder, root, relative, saved, saved)
                     except (OSError, Blocked):
-                        raise Blocked('Concurrent change preserved. Reconcile previous file at ' + location)
+                        raise Blocked(f'Reconcile {target} with pending file at {root / RECOVERY / pending}')
                     raise
-                backups[str(target)] = location
-                if read_instruction(folder, previous) != before:
-                    raise Blocked('Concurrent edit retained for reconciliation at ' + location)
+                backups[str(target)] = finish_instruction(folder, root, relative, before, content)
     for root, relative, _, content in planned:
         if instruction_bytes(root, relative) != content:
             raise Blocked('Private instruction verification failed: ' + str(relative))

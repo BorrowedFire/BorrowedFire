@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Protect memory edits and prevent unreviewed or divergent software installation."""
+import errno
 import hashlib
 import importlib.util
 import json
@@ -286,7 +287,7 @@ class SyncTests(unittest.TestCase):
         command, _ = self.instruction_fixture()
         command.parent.mkdir()
         move = sync.move_instruction
-        for timing in ('during', 'later'):
+        for timing in ('later', 'during'):
             command.write_bytes(b'original')
             with self.subTest(timing=timing), command.open('ab', buffering=0) as writer:
                 if timing == 'during':
@@ -297,7 +298,9 @@ class SyncTests(unittest.TestCase):
                     with patch.object(sync, 'move_instruction', side_effect=save):
                         with self.assertRaisesRegex(sync.Blocked, 'Concurrent edit retained'):
                             sync.sync_source(self.config, self.brain, self.prior)
-                    backup = Path(sync.retained_instructions(self.config)[0])
+                    backup, = [Path(f) for f in sync.retained_instructions(self.config) if f.endswith('.pending')]
+                    with self.assertRaisesRegex(sync.Blocked, 'Reconcile'):
+                        sync.sync_source(self.config, self.brain, self.prior)
                 else:
                     result = sync.sync_source(self.config, self.brain, self.prior)
                     backup = Path(result['private_instruction_backups'][str(command.resolve())])
@@ -629,6 +632,79 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(command.read_bytes(), b'original')
         saved, = sync.retained_instructions(self.config)
         self.assertEqual(Path(saved).read_bytes(), b'owner edit and later edit')
+
+    @requires_mac_rename
+    def test_failed_rollback_blocks_retry_without_status_until_reconciled(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        original = command.stat()
+        self.git(self.brain, 'remote', 'add', 'origin', str(self.brain))
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        status = self.root / 'status.json'
+        status.write_text(json.dumps({'borrowedfire': self.prior}))
+        move, stage = sync.move_instruction, sync.staged_instruction
+
+        def edit(source, destination, **kwargs):
+            if kwargs.get('replace'):
+                command.write_bytes(b'owner edit')
+            move(source, destination, **kwargs)
+
+        def full(folder, data):
+            if data == b'owner edit':
+                raise OSError(errno.ENOSPC, 'disk full')
+            return stage(folder, data)
+
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'):
+            with patch.object(sync, 'move_instruction', side_effect=edit), \
+                    patch.object(sync, 'staged_instruction', side_effect=full):
+                self.assertEqual(sync.main(), 1)
+            self.assertFalse(command.exists())
+            failure = json.loads(status.read_text())['borrowedfire']
+            saved, = failure['private_instruction_recovery']
+            self.assertTrue(saved.endswith('.pending'))
+            for content in (None, b'original', self.sources[0].read_bytes()):
+                status.unlink()
+                if content is not None:
+                    command.write_bytes(content)
+                self.assertEqual(sync.main(), 1)
+                result = json.loads(status.read_text())['borrowedfire']
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIn(str(command.resolve()), result['reason'])
+                self.assertIn(saved, result['reason'])
+                self.assertEqual(result['private_instruction_recovery'], [saved])
+                self.assertTrue(os.path.samestat(original, Path(saved).stat()))
+                self.assertEqual(Path(saved).read_bytes(), b'owner edit')
+                self.assertEqual(command.read_bytes() if command.exists() else None, content)
+                self.assertFalse(skill.exists())
+            # Simulate explicit reconciliation, retaining the edit outside updater storage.
+            archived = self.root / 'reconciled.md'
+            Path(saved).rename(archived)
+            self.assertEqual(sync.main(), 0)
+            self.assertEqual(archived.read_bytes(), b'owner edit')
+            self.assertEqual(skill.read_bytes(), self.sources[1].read_bytes())
+
+    @requires_mac_rename
+    def test_interrupted_claim_already_protects_the_displaced_inode(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        move = sync.move_instruction
+
+        def interrupt(source, destination, **kwargs):
+            move(source, destination, **kwargs)
+            if kwargs.get('replace'):
+                raise SystemExit(1)
+
+        with patch.object(sync, 'move_instruction', side_effect=interrupt), self.assertRaises(SystemExit):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+        with self.assertRaisesRegex(sync.Blocked, 'Reconcile'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+        self.assertFalse(command.exists())
 
     @requires_mac_rename
     def test_partial_install_reports_all_backups_on_failure_and_after_retry(self):

@@ -312,7 +312,14 @@ The `borrowedfire.private_instruction_backups` entry maps replacements in a succ
 the previous files. Check `borrowedfire.private_instruction_recovery` for the retained paths
 after a partial failure or retry. The list is rebuilt from the configured homes, even when
 `CODEX_HOME` has changed or the last status receipt is missing.
-The filename uses `+` for path separators, then a unique identifier and `.previous`. If the
+During replacement the original file has a `.pending` name derived from the SHA-256 of its
+harness-relative path. If publication or rollback leaves it pending, the next check blocks
+before installing any private files. The error identifies both paths. Stop editors still using
+the old file, compare both copies and preserve the desired edits. Move the pending file to a
+safe location outside the recovery folder after reconciliation. Never discard it to clear a
+warning. A missing status receipt cannot clear a pending file.
+
+A verified backup uses `+` for path separators, then a unique identifier and `.previous`. If the
 name would be too long, `sha256-` and the digest of the harness-relative path replace the path label. Backups
 remain until you reconcile them. A check that changes nothing creates no backup.
 A successful check reports the verified file count under `borrowedfire.private_instructions`.
