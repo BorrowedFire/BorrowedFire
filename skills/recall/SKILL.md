@@ -13,7 +13,7 @@ exists: look first.
 
 ## Rules
 
-- **Freshness:** Follow the retrieval rule in `remember/references/brain-schema.md`.
+- **Freshness:** Follow the retrieval rule in `../remember/references/brain-schema.md`.
   For read-only requests, search the local snapshot and report that upstream freshness is unverified.
 - **Cite pages.** Every claim sourced from the brain names its page path; quote the dated log line
   when the timeline matters.
