@@ -283,7 +283,7 @@ relative context symlinks survive atomic installation.
 
 ### Private commands and skill files
 
-To enroll individual files on one host, add a `private_instructions` object to its existing
+To enroll individual files on a Mac, add a `private_instructions` object to its existing
 updater config. Each key selects one file relative to `config/private-skills/` in the private
 brain. Each value is the SHA-256 of the unmodified file the host may encounter after a package
 update. Use the hash of the approved copy if there is no separate original.
@@ -303,11 +303,15 @@ The updater leaves sibling resources alone.
 Each replacement keeps the original file under the harness's owner-only
 `.borrowedfire-recovery` directory, outside package directories. Editors with the old file open
 can still save to it. Rollback restores a separate copy and leaves the original recoverable.
-Keep the destination and recovery directory on the same filesystem.
+The updater writes each complete file in private storage, then publishes it with an exclusive
+rename. A competing save blocks publication. Keep the destination and recovery directory on
+the same filesystem. Installation requires macOS support for `renameatx_np` with exclusive,
+no-follow and beneath-directory flags. If unavailable, the update blocks.
 
 The `borrowedfire.private_instruction_backups` entry maps replacements in a successful run to
 the previous files. Check `borrowedfire.private_instruction_recovery` for the retained paths
-after a partial failure or retry. This list is rebuilt from disk, even without a status receipt.
+after a partial failure or retry. The list is rebuilt from the configured homes, even when
+`CODEX_HOME` has changed or the last status receipt is missing.
 The filename uses `+` for path separators, then a unique identifier and `.previous`. Backups
 remain until you reconcile them. A check that changes nothing creates no backup.
 A successful check reports the verified file count under `borrowedfire.private_instructions`.

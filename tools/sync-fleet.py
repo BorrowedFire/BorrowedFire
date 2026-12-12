@@ -351,16 +351,13 @@ def discovered_harnesses(config):
 
 
 def instruction_bytes(root, relative):
-    path = root / relative
-    if any((root / parent).is_symlink() for parent in relative.parents) or path.is_symlink():
-        raise Blocked('Private instruction uses a symlink: ' + str(relative))
     try:
-        info = path.stat()
+        with instruction_directory(root, relative.parent) as parent:
+            return read_instruction(parent, relative.name)
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise Blocked('Private instruction must be a regular, unshared file: ' + str(relative))
-    return path.read_bytes()
+    except OSError as exc:
+        raise Blocked('Unsafe or unreadable private instruction (check for symlinks): ' + str(relative)) from exc
 
 
 def private_instructions(config, brain, revision, head, approved):
@@ -401,7 +398,7 @@ def private_instructions(config, brain, revision, head, approved):
         if kind == 'skills' and item in shared:
             raise Blocked('Private instruction conflicts with a shared skill: ' + name)
         source = Path('config/private-skills') / name
-        content = instruction_bytes(brain, source)
+        content = instruction_bytes(brain.resolve(strict=True), source)
         if not content or git(brain, 'ls-tree', revision, '--', str(source)) != (
                 '100644 blob ' + blob(content) + '\t' + str(source)):
             raise Blocked('Private instruction differs from the synchronized commit: ' + name)
@@ -413,6 +410,8 @@ def private_instructions(config, brain, revision, head, approved):
             if not any(git(brain, 'ls-tree', commit, '--', str(source)) == expected for commit in history):
                 raise Blocked('Private instruction has local changes; left untouched: ' + name)
         planned.append((root, target, current, content))
+    if sys.platform != 'darwin' and any(old != new for _, _, old, new in planned):
+        raise Blocked('Private instruction installation requires macOS renameatx_np')
     return planned
 
 
@@ -438,29 +437,36 @@ def instruction_directory(root, relative, create=False):
 
 
 def retained_instructions(config, errors=None):
-    """Rebuild the recovery list from disk even on a blocked run or after a lost receipt."""
+    """Inventory enrolled homes even if discovery failed (e.g. CODEX_HOME changed)."""
     entries = config.get('private_instructions')
-    paths = []
-    if isinstance(entries, dict):
-        for harness, root in [('claude', Path.home() / '.claude'), ('codex', codex_home())]:
-            if not any(k.startswith(harness + '/') for k in entries) or not root.is_absolute():
-                continue
-            try:
-                root = root.resolve(strict=True)
-                with instruction_directory(root, RECOVERY) as folder:
-                    for name in os.listdir(folder):
-                        if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous', name):
-                            paths.append(str(root / RECOVERY / name))
-            except FileNotFoundError:
-                continue
-            except (OSError, RuntimeError) as exc:
-                if errors is None:
-                    raise
-                errors.append(f'{harness}: {exc}')
-    return sorted(set(paths))
+    if not isinstance(entries, dict) or not entries:
+        return []
+    paths = set()
+    for harness in config['harnesses']:
+        context = Path(harness['context'])
+        app = {'AGENTS.md': 'codex', 'CLAUDE.md': 'claude'}.get(context.name)
+        root = Path(harness['skills']).parent
+        if (not app or not any(k.startswith(app + '/') for k in entries)
+                or not root.is_absolute() or str(root) == config.get('openclaw_workspace')):
+            continue
+        try:
+            if root.is_symlink():
+                raise OSError('Enrolled instruction home is a symlink')
+            root = root.resolve(strict=True)
+            with instruction_directory(root, RECOVERY) as folder:
+                for name in os.listdir(folder):
+                    if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous', name):
+                        paths.add(str(root / RECOVERY / name))
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError) as exc:
+            if errors is None:
+                raise
+            errors.append(f'{app}: {exc}')
+    return sorted(paths)
 
 
-def claimed_bytes(folder, name):
+def read_instruction(folder, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     with os.fdopen(fd, 'rb') as src:
         info = os.fstat(fd)
@@ -469,56 +475,53 @@ def claimed_bytes(folder, name):
         return src.read()
 
 
-def claim_instruction(folder, parent, name, previous):
+def move_instruction(source, destination, *, src_dir_fd, dst_dir_fd, replace=False):
+    """Resolve the complete relative path and move in one kernel operation."""
+    if sys.platform != 'darwin':
+        raise Blocked('Private instruction installation requires macOS renameatx_np')
+    import ctypes
+    # Darwin sys/stdio.h. No fallback to check-then-rename or to a moved package directory.
+    exclusive, nofollow_any, resolve_beneath = 0x04, 0x10, 0x20
+    flags = nofollow_any | resolve_beneath | (0 if replace else exclusive)
+    move = getattr(ctypes.CDLL(None, use_errno=True), 'renameatx_np', None)
+    if move is None:
+        raise Blocked('macOS renameatx_np is unavailable')
+    move.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    move.restype = ctypes.c_int
+    if move(src_dir_fd, os.fsencode(source), dst_dir_fd, os.fsencode(destination), flags):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
+def claim_instruction(folder, home, relative, previous):
     # A directory cannot be renamed over a regular file, even if swapped in at rename time.
     os.close(os.open(previous, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
     try:
-        os.rename(name, previous, src_dir_fd=parent, dst_dir_fd=folder)
-    except OSError:
+        move_instruction(relative, previous, src_dir_fd=home, dst_dir_fd=folder, replace=True)
+    except (OSError, Blocked):
         os.unlink(previous, dir_fd=folder)
         raise
+    # No-follow prevents traversal, but the source leaf itself can be a symlink.
+    info = os.stat(previous, dir_fd=folder, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        move_instruction(previous, relative, src_dir_fd=folder, dst_dir_fd=home)
+        raise Blocked('Private instruction changed type during update: ' + str(relative))
 
 
-def verify_reservation(root, relative, parent, fd):
-    with instruction_directory(root, relative.parent) as live:
-        target = os.stat(relative.name, dir_fd=live, follow_symlinks=False)
-        info = os.fstat(fd)
-        if (not os.path.samestat(os.fstat(live), os.fstat(parent))
-                or not os.path.samestat(info, target) or info.st_nlink != 2):
-            raise Blocked('Private instruction reservation changed: ' + str(relative))
-
-
-def publish_instruction(folder, parent, root, relative, data):
-    # Reserve the name without exposing any content. The pinned parent may have
-    # moved into a checkout during link, so verify its live ancestry before writing.
+@contextmanager
+def staged_instruction(folder, data):
+    # Finish and close the private copy before touching the installed file.
     staged = uuid.uuid4().hex + '.new'
-    name = relative.name
-    fd = os.open(staged, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
     try:
-        with os.fdopen(fd, 'wb', buffering=0) as output:
-            os.link(staged, name, src_dir_fd=folder, dst_dir_fd=parent, follow_symlinks=False)
-            writing = False
-            try:
-                verify_reservation(root, relative, parent, fd)
-                if os.fstat(fd).st_size:
-                    raise Blocked('Concurrent save to private instruction: ' + str(relative))
-                writing = True
-                if output.write(data) != len(data):
-                    raise Blocked('Incomplete instruction write: ' + str(relative))
-                verify_reservation(root, relative, parent, fd)
-            except (OSError, Blocked) as exc:
-                # Withdraw a failed publication through the original pinned directory.
-                # Leave a competing save in place. Never unlink a potentially edited file.
-                try:
-                    target = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                    if (writing or not target.st_size) and os.path.samestat(os.fstat(fd), target):
-                        previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
-                        claim_instruction(folder, parent, name, previous)
-                except FileNotFoundError:
-                    pass
-                raise Blocked('Cannot publish private instruction: ' + str(relative)) from exc
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+        yield staged
     finally:
-        os.unlink(staged, dir_fd=folder)
+        try:
+            os.unlink(staged, dir_fd=folder)
+        except FileNotFoundError:
+            pass  # Published by exclusive rename.
 
 
 def install_instructions(planned):
@@ -529,32 +532,35 @@ def install_instructions(planned):
         target = root / relative
         if instruction_bytes(root, relative) != before:
             raise Blocked('Private instruction changed during update: ' + str(target))
-        with instruction_directory(root, relative.parent, create=True) as parent, \
+        with instruction_directory(root, Path()) as home, \
+                instruction_directory(root, relative.parent, create=True), \
                 instruction_directory(root, RECOVERY, create=True) as folder:
             storage = os.fstat(folder)
             if storage.st_uid != os.geteuid() or storage.st_mode & 0o077:
                 raise Blocked('Private recovery directory must be owner-only')
-            if before is None:
-                publish_instruction(folder, parent, root, relative, content)
-                continue
-            previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
-            location = str(root / RECOVERY / previous)
-            claim_instruction(folder, parent, relative.name, previous)
-            try:
-                if claimed_bytes(folder, previous) != before:
-                    raise Blocked('Private instruction changed during update: ' + str(target))
-                publish_instruction(folder, parent, root, relative, content)
-            except (OSError, Blocked):
-                # Restore a separate copy. A competing save may replace it immediately.
-                # The original inode must survive both successful and failed rollback.
+            with staged_instruction(folder, content) as staged:
+                if before is None:
+                    move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
+                    continue
+                previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
+                location = str(root / RECOVERY / previous)
+                claim_instruction(folder, home, relative, previous)
                 try:
-                    publish_instruction(folder, parent, root, relative, claimed_bytes(folder, previous))
+                    if read_instruction(folder, previous) != before:
+                        raise Blocked('Private instruction changed during update: ' + str(target))
+                    move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
                 except (OSError, Blocked):
-                    raise Blocked('Concurrent change preserved. Reconcile previous file at ' + location)
-                raise
-            backups[str(target)] = location
-            if claimed_bytes(folder, previous) != before:
-                raise Blocked('Concurrent edit retained for reconciliation at ' + location)
+                    # Restore a separate copy. A competing save may replace it immediately.
+                    # The original inode must survive both successful and failed rollback.
+                    try:
+                        with staged_instruction(folder, read_instruction(folder, previous)) as restore:
+                            move_instruction(restore, relative, src_dir_fd=folder, dst_dir_fd=home)
+                    except (OSError, Blocked):
+                        raise Blocked('Concurrent change preserved. Reconcile previous file at ' + location)
+                    raise
+                backups[str(target)] = location
+                if read_instruction(folder, previous) != before:
+                    raise Blocked('Concurrent edit retained for reconciliation at ' + location)
     for root, relative, _, content in planned:
         if instruction_bytes(root, relative) != content:
             raise Blocked('Private instruction verification failed: ' + str(relative))
