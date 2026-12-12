@@ -234,17 +234,18 @@ class SyncTests(unittest.TestCase):
         rename = os.rename
         for timing in ('before', 'after'):
             command.write_bytes(b'original')
-            def save(source, destination):
+            def save(source, destination, **kwargs):
                 if timing == 'before':
                     command.write_bytes(b'edited')
-                rename(source, destination)
+                rename(source, destination, **kwargs)
                 if timing == 'after':
                     command.write_bytes(b'edited')
             with self.subTest(timing=timing), patch.object(sync.os, 'rename', side_effect=save):
                 with self.assertRaises(sync.Blocked):
                     sync.sync_source(self.config, self.brain, self.prior)
                 self.assertEqual(command.read_bytes(), b'edited')
-        self.assertEqual(next(command.parent.glob('.instruction-*/previous')).read_bytes(), b'original')
+        self.assertCountEqual([Path(f).read_bytes() for f in sync.retained_instructions(self.config)],
+                              [b'edited', b'original'])
 
     def test_instruction_checkout_hidden_by_ancestor_alias(self):
         self.instruction_fixture()
@@ -281,19 +282,127 @@ class SyncTests(unittest.TestCase):
             command.write_bytes(b'original')
             with self.subTest(timing=timing), command.open('ab', buffering=0) as writer:
                 if timing == 'during':
-                    def save(source, destination):
+                    def save(source, destination, **kwargs):
                         writer.write(b' edit')
-                        link(source, destination)
+                        link(source, destination, **kwargs)
                     with patch.object(sync.os, 'link', side_effect=save):
                         with self.assertRaisesRegex(sync.Blocked, 'Concurrent edit retained'):
                             sync.sync_source(self.config, self.brain, self.prior)
-                    backup = next(command.parent.glob('.instruction-*/previous'))
+                    backup = Path(sync.retained_instructions(self.config)[0])
                 else:
                     result = sync.sync_source(self.config, self.brain, self.prior)
                     backup = Path(result['private_instruction_backups'][str(command.resolve())])
                     writer.write(b' edit')
                 self.assertEqual(backup.read_bytes(), b'original edit')
                 self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
+
+    def test_recovery_cannot_write_to_a_checkout_next_to_the_target(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        recovery = command.parent.parent / sync.RECOVERY
+        self.clone.rename(recovery)
+        recovery.chmod(0o700)
+        self.config['source'] = str(recovery)
+        with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), b'original')
+        self.assertEqual(self.git(recovery, 'status', '--porcelain'), '')
+
+    def test_package_link_created_during_parent_creation_cannot_receive_private_bytes(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        mkdir = os.mkdir
+        foreign = self.clone / 'skills/demo'
+        before = sync.skill_entries(foreign)
+
+        def redirect(name, *args, **kwargs):
+            if name == 'local':
+                skill.parent.symlink_to(foreign)
+            return mkdir(name, *args, **kwargs)
+
+        with patch.object(sync.os, 'mkdir', side_effect=redirect), patch.object(sync, 'publish_instruction') as publish:
+            with self.assertRaises((sync.Blocked, OSError)):
+                sync.sync_source(self.config, self.brain, self.prior)
+            publish.assert_not_called()
+        self.assertTrue(skill.parent.is_symlink())
+        self.assertEqual(sync.skill_entries(foreign), before)
+
+    def test_package_swap_during_publish_uses_pinned_directory(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        foreign = self.clone / 'skills/demo'
+        before = sync.skill_entries(foreign)
+        link = os.link
+
+        def swap(source, destination, **kwargs):
+            skill.parent.rename(self.root / 'moved')
+            skill.parent.symlink_to(foreign)
+            link(source, destination, **kwargs)
+
+        with patch.object(sync.os, 'link', side_effect=swap), self.assertRaises(sync.Blocked):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(sync.skill_entries(foreign), before)
+        self.assertEqual((self.root / 'moved/SKILL.md').read_bytes(), self.sources[1].read_bytes())
+
+    def test_rollback_keeps_claimed_edit_after_package_replaces_restored_copy(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        rename, link = os.rename, os.link
+
+        def edit(source, destination, **kwargs):
+            command.write_bytes(b'owner edit')
+            rename(source, destination, **kwargs)
+
+        def replace(source, destination, **kwargs):
+            link(source, destination, **kwargs)
+            package = command.with_suffix('.update')
+            package.write_bytes(b'original')
+            os.replace(package, command)
+
+        with command.open('ab', buffering=0) as writer, patch.object(sync.os, 'rename', side_effect=edit), \
+                patch.object(sync.os, 'link', side_effect=replace), self.assertRaises(sync.Blocked):
+            try:
+                sync.sync_source(self.config, self.brain, self.prior)
+            finally:
+                writer.write(b' and later edit')
+        self.assertEqual(command.read_bytes(), b'original')
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(Path(saved).read_bytes(), b'owner edit and later edit')
+
+    def test_partial_install_reports_all_backups_on_failure_and_after_retry(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        self.git(self.brain, 'remote', 'add', 'origin', str(self.brain))
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        status = self.root / 'status.json'
+        status.write_text(json.dumps({'borrowedfire': self.prior}))
+        link = os.link
+
+        def fail_second(source, destination, **kwargs):
+            if destination == skill.name:
+                raise FileExistsError('package collision')
+            link(source, destination, **kwargs)
+
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'):
+            with patch.object(sync.os, 'link', side_effect=fail_second):
+                self.assertEqual(sync.main(), 1)
+            failure = json.loads(status.read_text())['borrowedfire']
+            self.assertEqual(failure['status'], 'blocked')
+            saved, = failure['private_instruction_recovery']
+            self.assertEqual(Path(saved).read_bytes(), b'original')
+            self.assertFalse(skill.exists())
+            status.unlink()
+            self.assertEqual(sync.main(), 0)
+            result = json.loads(status.read_text())['borrowedfire']
+            self.assertEqual(result['private_instruction_recovery'], [saved])
+            self.assertNotIn('private_instruction_backups', result)
+            self.assertEqual(skill.read_bytes(), self.sources[1].read_bytes())
 
     def test_instruction_change_during_install_is_preserved(self):
         command, _ = self.instruction_fixture()

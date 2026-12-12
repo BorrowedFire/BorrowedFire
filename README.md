@@ -300,9 +300,15 @@ updates recognized originals or earlier published copies of the same file. Unkno
 and missing private sources block the update. Only one mapping can own a destination.
 The updater leaves sibling resources alone.
 
-Each replacement retains the previous file under a private `.instruction-*/previous` directory
-beside the target. An editor with the old file open can still save to that copy. Check the
-update's `borrowedfire.private_instruction_backups` entry for the paths. Backups remain on disk
-until you reconcile them. A check that changes nothing creates no backup.
+Each replacement keeps the original file under the harness's owner-only
+`.borrowedfire-recovery` directory, outside package directories. Editors with the old file open
+can still save to it. Rollback restores a separate copy and leaves the original recoverable.
+Keep the destination and recovery directory on the same filesystem.
+
+The `borrowedfire.private_instruction_backups` entry maps replacements in a successful run to
+the previous files. Check `borrowedfire.private_instruction_recovery` for the retained paths
+after a partial failure or retry. This list is rebuilt from disk, even without a status receipt.
+The filename uses `+` for path separators, then a unique identifier and `.previous`. Backups
+remain until you reconcile them. A check that changes nothing creates no backup.
 A successful check reports the verified file count under `borrowedfire.private_instructions`.
 Remove a key to stop managing that file. The installed copy stays in place.

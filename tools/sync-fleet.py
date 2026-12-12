@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pull memory and install an explicitly reviewed Borrowed Fire revision."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 class Blocked(Exception):
     pass
@@ -394,7 +396,7 @@ def private_instructions(config, brain, revision, head, approved):
         if any(target == other and root.samefile(base) for base, other, _, _ in planned):
             raise Blocked('Multiple private instructions target the same file: ' + name)
         if any(parent.exists() and (parent.samefile(repo) or parent.samefile(brain))
-               for parent in (root / target).parents):
+               for parent in (*(root / target).parents, root / RECOVERY)):
             raise Blocked('Private instruction destination inside a synchronized checkout: ' + name)
         if kind == 'skills' and item in shared:
             raise Blocked('Private instruction conflicts with a shared skill: ' + name)
@@ -414,6 +416,66 @@ def private_instructions(config, brain, revision, head, approved):
     return planned
 
 
+RECOVERY = '.borrowedfire-recovery'
+
+
+@contextmanager
+def instruction_directory(root, relative, create=False):
+    """Pin every component. A package can replace a directory between planning and install."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = os.open(root.anchor, flags)
+        stack.callback(os.close, fd)
+        for index, part in enumerate((root / relative).parts[1:], 1):
+            if create and index >= len(root.parts):
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def retained_instructions(config):
+    """Rebuild the recovery list from disk even on a blocked run or after a lost receipt."""
+    entries = config.get('private_instructions')
+    paths = []
+    if isinstance(entries, dict):
+        for harness, root in [('claude', Path.home() / '.claude'), ('codex', codex_home())]:
+            if not any(k.startswith(harness + '/') for k in entries) or not root.is_absolute():
+                continue
+            root = root.resolve(strict=True)
+            try:
+                with instruction_directory(root, RECOVERY) as folder:
+                    for name in os.listdir(folder):
+                        if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous', name):
+                            paths.append(str(root / RECOVERY / name))
+            except FileNotFoundError:
+                continue
+    return sorted(set(paths))
+
+
+def claimed_bytes(folder, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, 'rb') as src:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Blocked('Private instruction changed type during update')
+        return src.read()
+
+
+def publish_instruction(folder, parent, name, data):
+    staged = uuid.uuid4().hex + '.new'
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+        os.link(staged, name, src_dir_fd=folder, dst_dir_fd=parent, follow_symlinks=False)
+    finally:
+        os.unlink(staged, dir_fd=folder)
+
+
 def install_instructions(planned):
     backups = {}
     for root, relative, before, content in planned:
@@ -422,39 +484,32 @@ def install_instructions(planned):
         target = root / relative
         if instruction_bytes(root, relative) != before:
             raise Blocked('Private instruction changed during update: ' + str(target))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Claim the actual old file before comparing it. Never replace a racing save.
-        work = Path(tempfile.mkdtemp(prefix='.instruction-', dir=target.parent))
-        staged, previous = work / 'new', work / 'previous'
-        try:
-            with staged.open('xb') as output:
-                os.fchmod(output.fileno(), 0o600)
-                output.write(content)
-            if instruction_bytes(root, relative) != before:
-                raise Blocked('Private instruction changed during update: ' + str(target))
-            if before is not None:
-                os.rename(target, previous)
+        with instruction_directory(root, relative.parent, create=True) as parent, \
+                instruction_directory(root, RECOVERY, create=True) as folder:
+            storage = os.fstat(folder)
+            if storage.st_uid != os.geteuid() or storage.st_mode & 0o077:
+                raise Blocked('Private recovery directory must be owner-only')
+            if before is None:
+                publish_instruction(folder, parent, relative.name, content)
+                continue
+            previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
+            location = str(root / RECOVERY / previous)
+            os.rename(relative.name, previous, src_dir_fd=parent, dst_dir_fd=folder)
             try:
-                if instruction_bytes(work, Path('previous')) != before:
+                if claimed_bytes(folder, previous) != before:
                     raise Blocked('Private instruction changed during update: ' + str(target))
-                os.link(staged, target)
+                publish_instruction(folder, parent, relative.name, content)
             except (OSError, Blocked):
-                if before is not None:
-                    try:
-                        os.link(previous, target, follow_symlinks=False)
-                    except OSError:
-                        raise Blocked('Concurrent change preserved. Reconcile previous file at ' + str(previous))
-                    previous.unlink()
+                # Restore a separate copy. A competing save may replace it immediately.
+                # The original inode must survive both successful and failed rollback.
+                try:
+                    publish_instruction(folder, parent, relative.name, claimed_bytes(folder, previous))
+                except (OSError, Blocked):
+                    raise Blocked('Concurrent change preserved. Reconcile previous file at ' + location)
                 raise
-            # A writer may still have the old inode open. Keep it even after verification.
-            if before is not None:
-                backups[str(target)] = str(previous)
-                if instruction_bytes(work, Path('previous')) != before:
-                    raise Blocked('Concurrent edit retained for reconciliation at ' + str(previous))
-        finally:
-            staged.unlink(missing_ok=True)
-            if not os.path.lexists(previous):
-                work.rmdir()
+            backups[str(target)] = location
+            if claimed_bytes(folder, previous) != before:
+                raise Blocked('Concurrent edit retained for reconciliation at ' + location)
     for root, relative, _, content in planned:
         if instruction_bytes(root, relative) != content:
             raise Blocked('Private instruction verification failed: ' + str(relative))
@@ -663,6 +718,14 @@ def main():
                 status[name] = operation()
             except (Blocked, OSError, ValueError) as exc:
                 status[name] = {'status': 'blocked', 'reason': str(exc)}
+        try:
+            recovery = retained_instructions(config)
+            if recovery:
+                status['borrowedfire']['private_instruction_recovery'] = recovery
+        except (OSError, RuntimeError) as exc:
+            result = status['borrowedfire']
+            result['status'] = 'blocked'
+            result['reason'] = result.get('reason', '') + ' Cannot list instruction backups: ' + str(exc)
         if config.get('git_identity_policy'):
             try:
                 if any(status[key]['status'] != 'current' for key in ('prometheus', 'borrowedfire')):
