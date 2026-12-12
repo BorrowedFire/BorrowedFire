@@ -437,7 +437,7 @@ def instruction_directory(root, relative, create=False):
         yield fd
 
 
-def retained_instructions(config):
+def retained_instructions(config, errors=None):
     """Rebuild the recovery list from disk even on a blocked run or after a lost receipt."""
     entries = config.get('private_instructions')
     paths = []
@@ -445,14 +445,18 @@ def retained_instructions(config):
         for harness, root in [('claude', Path.home() / '.claude'), ('codex', codex_home())]:
             if not any(k.startswith(harness + '/') for k in entries) or not root.is_absolute():
                 continue
-            root = root.resolve(strict=True)
             try:
+                root = root.resolve(strict=True)
                 with instruction_directory(root, RECOVERY) as folder:
                     for name in os.listdir(folder):
                         if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous', name):
                             paths.append(str(root / RECOVERY / name))
             except FileNotFoundError:
                 continue
+            except (OSError, RuntimeError) as exc:
+                if errors is None:
+                    raise
+                errors.append(f'{harness}: {exc}')
     return sorted(set(paths))
 
 
@@ -465,13 +469,54 @@ def claimed_bytes(folder, name):
         return src.read()
 
 
-def publish_instruction(folder, parent, name, data):
-    staged = uuid.uuid4().hex + '.new'
-    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+def claim_instruction(folder, parent, name, previous):
+    # A directory cannot be renamed over a regular file, even if swapped in at rename time.
+    os.close(os.open(previous, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
     try:
-        with os.fdopen(fd, 'wb') as output:
-            output.write(data)
-        os.link(staged, name, src_dir_fd=folder, dst_dir_fd=parent, follow_symlinks=False)
+        os.rename(name, previous, src_dir_fd=parent, dst_dir_fd=folder)
+    except OSError:
+        os.unlink(previous, dir_fd=folder)
+        raise
+
+
+def verify_reservation(root, relative, parent, fd):
+    with instruction_directory(root, relative.parent) as live:
+        target = os.stat(relative.name, dir_fd=live, follow_symlinks=False)
+        info = os.fstat(fd)
+        if (not os.path.samestat(os.fstat(live), os.fstat(parent))
+                or not os.path.samestat(info, target) or info.st_nlink != 2):
+            raise Blocked('Private instruction reservation changed: ' + str(relative))
+
+
+def publish_instruction(folder, parent, root, relative, data):
+    # Reserve the name without exposing any content. The pinned parent may have
+    # moved into a checkout during link, so verify its live ancestry before writing.
+    staged = uuid.uuid4().hex + '.new'
+    name = relative.name
+    fd = os.open(staged, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, 'wb', buffering=0) as output:
+            os.link(staged, name, src_dir_fd=folder, dst_dir_fd=parent, follow_symlinks=False)
+            writing = False
+            try:
+                verify_reservation(root, relative, parent, fd)
+                if os.fstat(fd).st_size:
+                    raise Blocked('Concurrent save to private instruction: ' + str(relative))
+                writing = True
+                if output.write(data) != len(data):
+                    raise Blocked('Incomplete instruction write: ' + str(relative))
+                verify_reservation(root, relative, parent, fd)
+            except (OSError, Blocked) as exc:
+                # Withdraw a failed publication through the original pinned directory.
+                # Leave a competing save in place. Never unlink a potentially edited file.
+                try:
+                    target = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if (writing or not target.st_size) and os.path.samestat(os.fstat(fd), target):
+                        previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
+                        claim_instruction(folder, parent, name, previous)
+                except FileNotFoundError:
+                    pass
+                raise Blocked('Cannot publish private instruction: ' + str(relative)) from exc
     finally:
         os.unlink(staged, dir_fd=folder)
 
@@ -490,20 +535,20 @@ def install_instructions(planned):
             if storage.st_uid != os.geteuid() or storage.st_mode & 0o077:
                 raise Blocked('Private recovery directory must be owner-only')
             if before is None:
-                publish_instruction(folder, parent, relative.name, content)
+                publish_instruction(folder, parent, root, relative, content)
                 continue
             previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
             location = str(root / RECOVERY / previous)
-            os.rename(relative.name, previous, src_dir_fd=parent, dst_dir_fd=folder)
+            claim_instruction(folder, parent, relative.name, previous)
             try:
                 if claimed_bytes(folder, previous) != before:
                     raise Blocked('Private instruction changed during update: ' + str(target))
-                publish_instruction(folder, parent, relative.name, content)
+                publish_instruction(folder, parent, root, relative, content)
             except (OSError, Blocked):
                 # Restore a separate copy. A competing save may replace it immediately.
                 # The original inode must survive both successful and failed rollback.
                 try:
-                    publish_instruction(folder, parent, relative.name, claimed_bytes(folder, previous))
+                    publish_instruction(folder, parent, root, relative, claimed_bytes(folder, previous))
                 except (OSError, Blocked):
                     raise Blocked('Concurrent change preserved. Reconcile previous file at ' + location)
                 raise
@@ -718,14 +763,14 @@ def main():
                 status[name] = operation()
             except (Blocked, OSError, ValueError) as exc:
                 status[name] = {'status': 'blocked', 'reason': str(exc)}
-        try:
-            recovery = retained_instructions(config)
-            if recovery:
-                status['borrowedfire']['private_instruction_recovery'] = recovery
-        except (OSError, RuntimeError) as exc:
+        errors = []
+        recovery = retained_instructions(config, errors)
+        if recovery:
+            status['borrowedfire']['private_instruction_recovery'] = recovery
+        if errors:
             result = status['borrowedfire']
             result['status'] = 'blocked'
-            result['reason'] = result.get('reason', '') + ' Cannot list instruction backups: ' + str(exc)
+            result['reason'] = result.get('reason', '') + ' Cannot list instruction backups: ' + ', '.join(errors)
         if config.get('git_identity_policy'):
             try:
                 if any(status[key]['status'] != 'current' for key in ('prometheus', 'borrowedfire')):

@@ -329,7 +329,7 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(skill.parent.is_symlink())
         self.assertEqual(sync.skill_entries(foreign), before)
 
-    def test_package_swap_during_publish_uses_pinned_directory(self):
+    def test_moved_package_during_publish_cannot_receive_private_bytes(self):
         command, skill = self.instruction_fixture()
         command.parent.mkdir()
         command.write_bytes(self.sources[0].read_bytes())
@@ -338,14 +338,79 @@ class SyncTests(unittest.TestCase):
         link = os.link
 
         def swap(source, destination, **kwargs):
-            skill.parent.rename(self.root / 'moved')
+            skill.parent.rename(self.clone / 'moved')
             skill.parent.symlink_to(foreign)
             link(source, destination, **kwargs)
 
         with patch.object(sync.os, 'link', side_effect=swap), self.assertRaises(sync.Blocked):
             sync.sync_source(self.config, self.brain, self.prior)
         self.assertEqual(sync.skill_entries(foreign), before)
-        self.assertEqual((self.root / 'moved/SKILL.md').read_bytes(), self.sources[1].read_bytes())
+        self.assertFalse((self.clone / 'moved/SKILL.md').exists())
+        self.assertEqual(self.git(self.clone, 'status', '--porcelain'), '')
+
+    def test_package_moves_after_reservation_check(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        moved = self.clone / 'moved'
+        verify = sync.verify_reservation
+
+        def swap(*args):
+            verify(*args)
+            skill.parent.rename(moved)
+
+        with patch.object(sync, 'verify_reservation', side_effect=swap), self.assertRaises(sync.Blocked):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse((moved / 'SKILL.md').exists())
+        self.assertEqual(self.git(self.clone, 'status', '--porcelain'), '')
+
+    def test_save_to_reserved_name_stays_in_place(self):
+        command, _ = self.instruction_fixture()
+        link = os.link
+
+        def save(source, destination, **kwargs):
+            link(source, destination, **kwargs)
+            command.write_bytes(b'editor save')
+
+        with patch.object(sync.os, 'link', side_effect=save), self.assertRaises(sync.Blocked):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), b'editor save')
+        self.assertEqual(sync.retained_instructions(self.config), [])
+
+    def test_claim_cannot_move_a_concurrent_directory_replacement(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        rename = os.rename
+
+        def swap(source, destination, **kwargs):
+            command.unlink()
+            command.mkdir()
+            (command / 'owner').write_bytes(b'keep')
+            rename(source, destination, **kwargs)
+
+        with patch.object(sync.os, 'rename', side_effect=swap), self.assertRaises(OSError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual((command / 'owner').read_bytes(), b'keep')
+        self.assertEqual(sync.retained_instructions(self.config), [])
+
+    def test_inaccessible_recovery_does_not_hide_another_harness(self):
+        self.instruction_fixture()
+        self.config['private_instructions']['claude/commands/check.md'] = '0' * 64
+        recovery = self.root / '.claude' / sync.RECOVERY
+        recovery.mkdir(parents=True, mode=0o700)
+        saved = recovery / ('commands+check.md.' + 'f' * 32 + '.previous')
+        saved.write_bytes(b'saved')
+        (self.root / '.codex' / sync.RECOVERY).touch()
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'):
+            for _ in range(2):
+                self.assertEqual(sync.main(), 1)
+                result = json.loads((self.root / 'status.json').read_text())['borrowedfire']
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIn('Cannot list instruction backups: codex', result['reason'])
+                self.assertEqual(result['private_instruction_recovery'], [str(saved.resolve())])
 
     def test_rollback_keeps_claimed_edit_after_package_replaces_restored_copy(self):
         command, _ = self.instruction_fixture()
