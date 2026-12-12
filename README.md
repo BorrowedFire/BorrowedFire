@@ -290,12 +290,15 @@ update. Use the hash of the approved copy if there is no separate original.
 
 For example, `claude/commands/check.md` installs at `~/.claude/commands/check.md` and
 `codex/skills/<name>/SKILL.md` at `~/.codex/skills/<name>/SKILL.md`. Both layouts support enrolled
-Claude and Codex home directories. Use lowercase letters, digits, underscores and hyphens for
-names, starting with a letter or digit. Shared skill names are reserved.
+Claude and Codex directories. A custom `CODEX_HOME` replaces `~/.codex`. Use lowercase letters,
+digits, underscores and hyphens for names, starting with a letter or digit. Shared skill names
+are reserved. Keep destinations outside both synchronized repositories.
 
 Commit and publish the reviewed private files before enabling the mapping. Every session check
 verifies their exact bytes, even when the software is current. It restores missing files and
 updates recognized originals or earlier published copies of the same file. Unknown edits, links
-and missing private sources block the update. The updater leaves sibling resources alone.
+and missing private sources block the update. If another save prevents restoration during
+an update, the status identifies the retained previous file for reconciliation.
+The updater leaves sibling resources alone.
 A successful check reports the verified file count under `borrowedfire.private_instructions`.
 Remove a key to stop managing that file. The installed copy stays in place.

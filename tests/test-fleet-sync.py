@@ -116,6 +116,9 @@ class SyncTests(unittest.TestCase):
 
     def instruction_fixture(self):
         self.private_fixture()
+        environment = patch.dict(os.environ, {'CODEX_HOME': str(self.root / '.codex')})
+        environment.start()
+        self.addCleanup(environment.stop)
         home = patch.object(Path, 'home', return_value=self.root)
         home.start()
         self.addCleanup(home.stop)
@@ -182,6 +185,66 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(sync.Blocked, 'synchronized commit'):
             sync.sync_source(self.config, self.brain, self.prior)
         self.assertFalse(command.exists())
+
+    def test_relocated_codex_instructions_follow_enrollment(self):
+        command, _ = self.instruction_fixture()
+        moved = self.root / 'relocated'
+        (self.root / '.codex').rename(moved)
+        for harness in self.config['harnesses']:
+            for key, value in harness.items():
+                harness[key] = str(moved / Path(value).name)
+        with patch.dict(os.environ, {'CODEX_HOME': str(moved)}):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual((moved / 'commands/check.md').read_bytes(), self.sources[0].read_bytes())
+        self.assertFalse(command.exists())
+
+    def test_private_instructions_never_enter_a_synchronized_checkout(self):
+        command, _ = self.instruction_fixture()
+        for repo in (self.clone, self.brain):
+            with self.subTest(repo=repo):
+                command.parent.symlink_to(repo)
+                with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+                    sync.sync_source(self.config, self.brain, self.prior)
+                self.assertFalse((repo / command.name).exists())
+                command.parent.unlink()
+        self.clone.rename(command.parent)
+        self.config['source'] = str(command.parent)
+        with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+
+    def test_private_update_recognizes_pre_merge_main(self):
+        command, _ = self.instruction_fixture()
+        source = self.sources[0]
+        command.parent.mkdir()
+        command.write_bytes(source.read_bytes())
+        self.git(self.brain, 'switch', '-c', 'topic', 'HEAD^')
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b'second parent')
+        self.git(self.brain, 'add', str(source))
+        self.git(self.brain, 'commit', '-m', 'updated instruction')
+        self.git(self.brain, 'switch', 'main')
+        self.git(self.brain, 'merge', '--no-ff', '-X', 'theirs', '-m', 'adopt incoming version', 'topic')
+        sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), b'second parent')
+
+    def test_instruction_preserves_edits_on_either_side_of_rename(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        rename = os.rename
+        for timing in ('before', 'after'):
+            command.write_bytes(b'original')
+            def save(source, destination):
+                if timing == 'before':
+                    command.write_bytes(b'edited')
+                rename(source, destination)
+                if timing == 'after':
+                    command.write_bytes(b'edited')
+            with self.subTest(timing=timing), patch.object(sync.os, 'rename', side_effect=save):
+                with self.assertRaises(sync.Blocked):
+                    sync.sync_source(self.config, self.brain, self.prior)
+                self.assertEqual(command.read_bytes(), b'edited')
+        self.assertEqual(next(command.parent.glob('.instruction-*/previous')).read_bytes(), b'original')
 
     def test_instruction_change_during_install_is_preserved(self):
         command, _ = self.instruction_fixture()

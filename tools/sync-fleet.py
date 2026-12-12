@@ -328,11 +328,15 @@ def verify_agents(repo, agents):
             raise Blocked('Installed agent differs from reviewed source: ' + name)
 
 
+def codex_home():
+    return Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
+
+
 def discovered_harnesses(config):
     home = Path.home()
     found = []
     for root, context in [(home / '.claude', 'CLAUDE.md'),
-                          (Path(os.environ.get('CODEX_HOME', home / '.codex')), 'AGENTS.md'),
+                          (codex_home(), 'AGENTS.md'),
                           (home / '.qwen', 'QWEN.md')]:
         if root.is_dir():
             found.append({'skills': str(root / 'skills'), 'context': str(root / context)})
@@ -378,11 +382,14 @@ def private_instructions(config, brain, revision, head, approved):
             raise Blocked('Invalid private instruction path')
         if not isinstance(original, str) or not re.fullmatch('[0-9a-f]{64}', original):
             raise Blocked('Invalid original instruction SHA-256')
-        target = Path('.' + name)
-        harness, kind, item = target.parts[:3]
-        skills = Path.home() / harness / 'skills'
-        if not any(skills == Path(h['skills']) for h in config['harnesses']):
+        harness, kind, item = name.split('/')[:3]
+        root = codex_home() if harness == 'codex' else Path.home() / '.claude'
+        if not root.is_absolute() or not any(root / 'skills' == Path(h['skills']) for h in config['harnesses']):
             raise Blocked('Private instruction needs an enrolled harness: ' + name)
+        target = Path(name).relative_to(harness)
+        if any(parent.exists() and (parent.samefile(repo) or parent.samefile(brain))
+               for parent in (root / target).parents):
+            raise Blocked('Private instruction destination inside a synchronized checkout: ' + name)
         if kind == 'skills' and item in shared:
             raise Blocked('Private instruction conflicts with a shared skill: ' + name)
         source = Path('config/private-skills') / name
@@ -390,40 +397,55 @@ def private_instructions(config, brain, revision, head, approved):
         if not content or git(brain, 'ls-tree', revision, '--', str(source)) != (
                 '100644 blob ' + blob(content) + '\t' + str(source)):
             raise Blocked('Private instruction differs from the synchronized commit: ' + name)
-        current = instruction_bytes(Path.home(), target)
+        current = instruction_bytes(root, target)
         if current is not None and current != content and hashlib.sha256(current).hexdigest() != original:
             # As with global context, only published history for this exact path can authorize a refresh.
             expected = '100644 blob ' + blob(current) + '\t' + str(source)
-            history = git(brain, 'rev-list', revision, '--', str(source)).splitlines()
+            history = git(brain, 'rev-list', '--full-history', revision, '--', str(source)).splitlines()
             if not any(git(brain, 'ls-tree', commit, '--', str(source)) == expected for commit in history):
                 raise Blocked('Private instruction has local changes; left untouched: ' + name)
-        planned.append((target, current, content))
+        planned.append((root, target, current, content))
     return planned
 
 
 def install_instructions(planned):
-    home = Path.home()
-    for relative, before, content in planned:
+    for root, relative, before, content in planned:
         if before == content:
             continue
-        target = home / relative
-        if instruction_bytes(home, relative) != before:
-            raise Blocked('Private instruction changed during update: ' + str(relative))
+        target = root / relative
+        if instruction_bytes(root, relative) != before:
+            raise Blocked('Private instruction changed during update: ' + str(target))
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as staged:
+        # Claim the actual old file before comparing it. Never replace a racing save.
+        work = Path(tempfile.mkdtemp(prefix='.instruction-', dir=target.parent))
+        staged, previous = work / 'new', work / 'previous'
+        try:
+            with staged.open('xb') as output:
+                os.fchmod(output.fileno(), 0o600)
+                output.write(content)
+            if instruction_bytes(root, relative) != before:
+                raise Blocked('Private instruction changed during update: ' + str(target))
+            if before is not None:
+                os.rename(target, previous)
             try:
-                staged.write(content)
-                staged.close()
-                if instruction_bytes(home, relative) != before:
-                    raise Blocked('Private instruction changed during update: ' + str(relative))
-                if before is None:
-                    os.link(staged.name, target)
-                else:
-                    os.replace(staged.name, target)
-            finally:
-                Path(staged.name).unlink(missing_ok=True)
-    for relative, _, content in planned:
-        if instruction_bytes(home, relative) != content:
+                if instruction_bytes(work, Path('previous')) != before:
+                    raise Blocked('Private instruction changed during update: ' + str(target))
+                os.link(staged, target)
+            except (OSError, Blocked):
+                if before is not None:
+                    try:
+                        os.link(previous, target, follow_symlinks=False)
+                    except OSError:
+                        raise Blocked('Concurrent change preserved. Reconcile previous file at ' + str(previous))
+                    previous.unlink()
+                raise
+            previous.unlink(missing_ok=True)
+        finally:
+            staged.unlink(missing_ok=True)
+            if not os.path.lexists(previous):
+                work.rmdir()
+    for root, relative, _, content in planned:
+        if instruction_bytes(root, relative) != content:
             raise Blocked('Private instruction verification failed: ' + str(relative))
 
 
