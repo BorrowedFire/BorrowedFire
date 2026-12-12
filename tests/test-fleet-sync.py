@@ -246,6 +246,55 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(command.read_bytes(), b'edited')
         self.assertEqual(next(command.parent.glob('.instruction-*/previous')).read_bytes(), b'original')
 
+    def test_instruction_checkout_hidden_by_ancestor_alias(self):
+        self.instruction_fixture()
+        alias = self.root / 'alias'
+        alias.symlink_to(self.clone / '.git')
+        moved = alias / 'relocated'
+        (self.root / '.codex').rename(moved)
+        for harness in self.config['harnesses']:
+            for key, value in harness.items():
+                harness[key] = str(moved / Path(value).name)
+        with patch.dict(os.environ, {'CODEX_HOME': str(moved)}):
+            with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+                sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse((moved / 'commands').exists())
+
+    def test_duplicate_physical_instruction_destinations_block_before_install(self):
+        self.instruction_fixture()
+        root = self.root / '.claude'
+        (self.root / '.codex').rename(root)
+        for harness in self.config['harnesses']:
+            for key, value in harness.items():
+                harness[key] = str(root / Path(value).name)
+        self.config['private_instructions']['claude/commands/check.md'] = '0' * 64
+        with patch.dict(os.environ, {'CODEX_HOME': str(root)}):
+            with self.assertRaisesRegex(sync.Blocked, 'target the same file'):
+                sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse((root / 'commands').exists())
+
+    def test_instruction_retains_saves_through_open_descriptors(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        link = os.link
+        for timing in ('during', 'later'):
+            command.write_bytes(b'original')
+            with self.subTest(timing=timing), command.open('ab', buffering=0) as writer:
+                if timing == 'during':
+                    def save(source, destination):
+                        writer.write(b' edit')
+                        link(source, destination)
+                    with patch.object(sync.os, 'link', side_effect=save):
+                        with self.assertRaisesRegex(sync.Blocked, 'Concurrent edit retained'):
+                            sync.sync_source(self.config, self.brain, self.prior)
+                    backup = next(command.parent.glob('.instruction-*/previous'))
+                else:
+                    result = sync.sync_source(self.config, self.brain, self.prior)
+                    backup = Path(result['private_instruction_backups'][str(command.resolve())])
+                    writer.write(b' edit')
+                self.assertEqual(backup.read_bytes(), b'original edit')
+                self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
+
     def test_instruction_change_during_install_is_preserved(self):
         command, _ = self.instruction_fixture()
         planned = sync.private_instructions(self.config, self.brain, self.git(self.brain, 'rev-parse', 'HEAD'),

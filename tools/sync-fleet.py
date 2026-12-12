@@ -386,7 +386,13 @@ def private_instructions(config, brain, revision, head, approved):
         root = codex_home() if harness == 'codex' else Path.home() / '.claude'
         if not root.is_absolute() or not any(root / 'skills' == Path(h['skills']) for h in config['harnesses']):
             raise Blocked('Private instruction needs an enrolled harness: ' + name)
+        if root.is_symlink():
+            raise Blocked('Private instruction uses a symlink: ' + name)
+        # An ancestor of a relocated home can alias a subdirectory of either checkout.
+        root = root.resolve(strict=True)
         target = Path(name).relative_to(harness)
+        if any(target == other and root.samefile(base) for base, other, _, _ in planned):
+            raise Blocked('Multiple private instructions target the same file: ' + name)
         if any(parent.exists() and (parent.samefile(repo) or parent.samefile(brain))
                for parent in (root / target).parents):
             raise Blocked('Private instruction destination inside a synchronized checkout: ' + name)
@@ -409,6 +415,7 @@ def private_instructions(config, brain, revision, head, approved):
 
 
 def install_instructions(planned):
+    backups = {}
     for root, relative, before, content in planned:
         if before == content:
             continue
@@ -439,7 +446,11 @@ def install_instructions(planned):
                         raise Blocked('Concurrent change preserved. Reconcile previous file at ' + str(previous))
                     previous.unlink()
                 raise
-            previous.unlink(missing_ok=True)
+            # A writer may still have the old inode open. Keep it even after verification.
+            if before is not None:
+                backups[str(target)] = str(previous)
+                if instruction_bytes(work, Path('previous')) != before:
+                    raise Blocked('Concurrent edit retained for reconciliation at ' + str(previous))
         finally:
             staged.unlink(missing_ok=True)
             if not os.path.lexists(previous):
@@ -447,6 +458,7 @@ def install_instructions(planned):
     for root, relative, _, content in planned:
         if instruction_bytes(root, relative) != content:
             raise Blocked('Private instruction verification failed: ' + str(relative))
+    return backups
 
 
 def sync_source(config, brain, prior, brain_revision=None):
@@ -524,7 +536,9 @@ def sync_source(config, brain, prior, brain_revision=None):
     if planned:
         if git(brain, 'rev-parse', 'HEAD') != revision:
             raise Blocked('Brain changed during instruction installation')
-        install_instructions(planned)
+        backups = install_instructions(planned)
+        if backups:
+            result['private_instruction_backups'] = backups
         result['private_instructions'] = len(planned)
     return result
 

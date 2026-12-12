@@ -297,8 +297,12 @@ are reserved. Keep destinations outside both synchronized repositories.
 Commit and publish the reviewed private files before enabling the mapping. Every session check
 verifies their exact bytes, even when the software is current. It restores missing files and
 updates recognized originals or earlier published copies of the same file. Unknown edits, links
-and missing private sources block the update. If another save prevents restoration during
-an update, the status identifies the retained previous file for reconciliation.
+and missing private sources block the update. Only one mapping can own a destination.
 The updater leaves sibling resources alone.
+
+Each replacement retains the previous file under a private `.instruction-*/previous` directory
+beside the target. An editor with the old file open can still save to that copy. Check the
+update's `borrowedfire.private_instruction_backups` entry for the paths. Backups remain on disk
+until you reconcile them. A check that changes nothing creates no backup.
 A successful check reports the verified file count under `borrowedfire.private_instructions`.
 Remove a key to stop managing that file. The installed copy stays in place.
