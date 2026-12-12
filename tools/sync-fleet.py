@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pull memory and install an explicitly reviewed Borrowed Fire revision."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 class Blocked(Exception):
     pass
@@ -328,11 +330,15 @@ def verify_agents(repo, agents):
             raise Blocked('Installed agent differs from reviewed source: ' + name)
 
 
+def codex_home():
+    return Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
+
+
 def discovered_harnesses(config):
     home = Path.home()
     found = []
     for root, context in [(home / '.claude', 'CLAUDE.md'),
-                          (Path(os.environ.get('CODEX_HOME', home / '.codex')), 'AGENTS.md'),
+                          (codex_home(), 'AGENTS.md'),
                           (home / '.qwen', 'QWEN.md')]:
         if root.is_dir():
             found.append({'skills': str(root / 'skills'), 'context': str(root / context)})
@@ -342,6 +348,286 @@ def discovered_harnesses(config):
             raise Blocked('Configured OpenClaw workspace is unavailable')
         found.append({'skills': str(root / 'skills'), 'context': str(root / 'AGENTS.md')})
     return found
+
+
+def instruction_bytes(root, relative):
+    try:
+        with instruction_directory(root, relative.parent) as parent:
+            return read_instruction(parent, relative.name)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Blocked('Unsafe or unreadable private instruction (check for symlinks): ' + str(relative)) from exc
+
+
+def private_instructions(config, brain, revision, head, approved):
+    """Only this host can select destinations. The synchronized brain supplies their bytes."""
+    entries = config.get('private_instructions', {})
+    if not isinstance(entries, dict):
+        raise Blocked('Private instructions must map paths to original SHA-256 hashes')
+    if not entries:
+        return []
+    repo = config['source']
+    shared = {s.casefold() for rev in {head, approved}
+              for s in git(repo, 'ls-tree', '-z', '--name-only', rev + ':skills').split('\0')}
+    algorithm = git(brain, 'rev-parse', '--show-object-format')
+
+    def blob(data):
+        return hashlib.new(algorithm, b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+
+    planned = []
+    for name, original in entries.items():
+        if not re.fullmatch(r'(?:claude|codex)/(?:commands/[a-z0-9][a-z0-9_-]*\.md|skills/[a-z0-9][a-z0-9_-]*/SKILL\.md)', name):
+            raise Blocked('Invalid private instruction path')
+        if not isinstance(original, str) or not re.fullmatch('[0-9a-f]{64}', original):
+            raise Blocked('Invalid original instruction SHA-256')
+        harness, kind, item = name.split('/')[:3]
+        root = codex_home() if harness == 'codex' else Path.home() / '.claude'
+        if not root.is_absolute() or not any(root / 'skills' == Path(h['skills']) for h in config['harnesses']):
+            raise Blocked('Private instruction needs an enrolled harness: ' + name)
+        if root.is_symlink():
+            raise Blocked('Private instruction uses a symlink: ' + name)
+        # An ancestor of a relocated home can alias a subdirectory of either checkout.
+        root = root.resolve(strict=True)
+        target = Path(name).relative_to(harness)
+        if any(target == other and root.samefile(base) for base, other, _, _ in planned):
+            raise Blocked('Multiple private instructions target the same file: ' + name)
+        if any(parent.exists() and (parent.samefile(repo) or parent.samefile(brain))
+               for parent in (*(root / target).parents, root / RECOVERY)):
+            raise Blocked('Private instruction destination inside a synchronized checkout: ' + name)
+        if kind == 'skills' and item in shared:
+            raise Blocked('Private instruction conflicts with a shared skill: ' + name)
+        source = Path('config/private-skills') / name
+        content = instruction_bytes(brain.resolve(strict=True), source)
+        if not content or git(brain, 'ls-tree', revision, '--', str(source)) != (
+                '100644 blob ' + blob(content) + '\t' + str(source)):
+            raise Blocked('Private instruction differs from the synchronized commit: ' + name)
+        check_pending_instruction(root, target)
+        current = instruction_bytes(root, target)
+        if current is not None and current != content and hashlib.sha256(current).hexdigest() != original:
+            # As with global context, only published history for this exact path can authorize a refresh.
+            expected = '100644 blob ' + blob(current) + '\t' + str(source)
+            history = git(brain, 'rev-list', '--full-history', revision, '--', str(source)).splitlines()
+            if not any(git(brain, 'ls-tree', commit, '--', str(source)) == expected for commit in history):
+                raise Blocked('Private instruction has local changes; left untouched: ' + name)
+        planned.append((root, target, current, content))
+    if sys.platform != 'darwin' and any(old != new for _, _, old, new in planned):
+        raise Blocked('Private instruction installation requires macOS renameatx_np')
+    return planned
+
+
+RECOVERY = '.borrowedfire-recovery'
+
+
+@contextmanager
+def instruction_directory(root, relative):
+    """Pin every component. A package can replace a directory between planning and install."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = os.open(root.anchor, flags)
+        stack.callback(os.close, fd)
+        for part in (root / relative).parts[1:]:
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def retained_instructions(config, errors=None):
+    """Inventory enrolled homes even if discovery failed (e.g. CODEX_HOME changed)."""
+    entries = config.get('private_instructions')
+    if not isinstance(entries, dict) or not entries:
+        return []
+    paths = set()
+    harnesses = config['harnesses']
+    # Discovery appends OpenClaw last. Exclude that entry, not an overlapping Codex home.
+    workspace = config.get('openclaw_workspace')
+    if workspace and harnesses and Path(harnesses[-1]['skills']).parent == Path(workspace):
+        harnesses = harnesses[:-1]
+    for harness in harnesses:
+        context = Path(harness['context'])
+        app = {'AGENTS.md': 'codex', 'CLAUDE.md': 'claude'}.get(context.name)
+        root = Path(harness['skills']).parent
+        if (not app or not any(k.startswith(app + '/') for k in entries)
+                or not root.is_absolute()):
+            continue
+        try:
+            if root.is_symlink():
+                raise OSError('Enrolled instruction home is a symlink')
+            root = root.resolve(strict=True)
+            with instruction_directory(root, RECOVERY) as folder:
+                for name in os.listdir(folder):
+                    if re.fullmatch(r'[a-zA-Z0-9_+.\-]+\.[a-f0-9]{32}\.previous|[a-f0-9]{64}\.pending', name):
+                        paths.add(str(root / RECOVERY / name))
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError) as exc:
+            if errors is None:
+                raise
+            errors.append(f'{app}: {exc}')
+    return sorted(paths)
+
+
+def read_instruction(folder, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, 'rb') as src:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Blocked('Private instruction changed type during update')
+        return src.read()
+
+
+def move_instruction(source, destination, *, src_dir_fd, dst_dir_fd, replace=False):
+    """Resolve the complete relative path and move in one kernel operation."""
+    if sys.platform != 'darwin':
+        raise Blocked('Private instruction installation requires macOS renameatx_np')
+    import ctypes
+    # Darwin sys/stdio.h. No fallback to check-then-rename or to a moved package directory.
+    exclusive, nofollow_any, resolve_beneath = 0x04, 0x10, 0x20
+    flags = nofollow_any | resolve_beneath | (0 if replace else exclusive)
+    move = getattr(ctypes.CDLL(None, use_errno=True), 'renameatx_np', None)
+    if move is None:
+        raise Blocked('macOS renameatx_np is unavailable')
+    move.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    move.restype = ctypes.c_int
+    if move(src_dir_fd, os.fsencode(source), dst_dir_fd, os.fsencode(destination), flags):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
+@contextmanager
+def instruction_storage(root):
+    with instruction_directory(root, Path()) as home:
+        try:
+            os.mkdir(RECOVERY, 0o700, dir_fd=home)
+        except FileExistsError:
+            pass
+        with instruction_directory(root, RECOVERY) as folder:
+            storage = os.fstat(folder)
+            if storage.st_uid != os.geteuid() or storage.st_mode & 0o077:
+                raise Blocked('Private recovery directory must be owner-only')
+            yield home, folder
+
+
+def ensure_instruction_parents(root, relative, home, folder):
+    # Publish missing directories with the same path constraints as files.
+    # Never mkdir through a package descriptor that might have moved.
+    for parent in reversed(relative.parents):
+        if parent == Path():
+            continue
+        try:
+            with instruction_directory(root, parent):
+                continue
+        except FileNotFoundError:
+            pass
+        staged = uuid.uuid4().hex + '.dir'
+        os.mkdir(staged, 0o700, dir_fd=folder)
+        try:
+            move_instruction(staged, parent, src_dir_fd=folder, dst_dir_fd=home)
+        except (OSError, Blocked):
+            os.rmdir(staged, dir_fd=folder)
+            raise
+
+
+def pending_name(relative):
+    return hashlib.sha256(str(relative).encode()).hexdigest() + '.pending'
+
+
+def check_pending_instruction(root, relative):
+    # A missing destination may be a failed rollback, even after status.json is lost.
+    pending = pending_name(relative)
+    try:
+        with instruction_directory(root, RECOVERY) as folder:
+            os.stat(pending, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise Blocked(f'Reconcile {root / relative} with pending file at {root / RECOVERY / pending}')
+
+
+def backup_name(folder, relative):
+    label = '+'.join(relative.parts)
+    suffix = '.' + uuid.uuid4().hex + '.previous'
+    if len(label + suffix) > os.fpathconf(folder, 'PC_NAME_MAX'):
+        label = 'sha256-' + hashlib.sha256(str(relative).encode()).hexdigest()
+    return label + suffix
+
+
+def claim_instruction(folder, home, relative, pending):
+    # A directory cannot be renamed over a regular file, even if swapped in at rename time.
+    os.close(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
+    try:
+        move_instruction(relative, pending, src_dir_fd=home, dst_dir_fd=folder, replace=True)
+    except (OSError, Blocked):
+        os.unlink(pending, dir_fd=folder)
+        raise
+    # No-follow prevents traversal, but the source leaf itself can be a symlink.
+    info = os.stat(pending, dir_fd=folder, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        move_instruction(pending, relative, src_dir_fd=folder, dst_dir_fd=home)
+        raise Blocked('Private instruction changed type during update: ' + str(relative))
+
+
+@contextmanager
+def staged_instruction(folder, data):
+    # Finish and close the private copy before touching the installed file.
+    staged = uuid.uuid4().hex + '.new'
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+        yield staged
+    finally:
+        try:
+            os.unlink(staged, dir_fd=folder)
+        except FileNotFoundError:
+            pass  # Published by exclusive rename.
+
+
+def finish_instruction(folder, root, relative, original, installed):
+    # The pending file IS the claimed inode. A crash or failure before this
+    # final rename leaves a durable recovery obligation without another write.
+    pending = pending_name(relative)
+    if instruction_bytes(root, relative) != installed or read_instruction(folder, pending) != original:
+        raise Blocked('Concurrent edit retained for reconciliation at ' + str(root / RECOVERY / pending))
+    previous = Path(backup_name(folder, relative))
+    move_instruction(pending, previous, src_dir_fd=folder, dst_dir_fd=folder)
+    return str(root / RECOVERY / previous)
+
+
+def install_instructions(planned):
+    backups = {}
+    for root, relative, before, content in planned:
+        if before == content:
+            continue
+        target = root / relative
+        if instruction_bytes(root, relative) != before:
+            raise Blocked('Private instruction changed during update: ' + str(target))
+        with instruction_storage(root) as (home, folder):
+            ensure_instruction_parents(root, relative, home, folder)
+            with staged_instruction(folder, content) as staged:
+                if before is None:
+                    move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
+                    continue
+                pending = pending_name(relative)
+                claim_instruction(folder, home, relative, pending)
+                try:
+                    if read_instruction(folder, pending) != before:
+                        raise Blocked('Private instruction changed during update: ' + str(target))
+                    move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
+                except (OSError, Blocked):
+                    # Restore a separate copy. A competing save may replace it immediately.
+                    try:
+                        saved = read_instruction(folder, pending)
+                        with staged_instruction(folder, saved) as restore:
+                            move_instruction(restore, relative, src_dir_fd=folder, dst_dir_fd=home)
+                        finish_instruction(folder, root, relative, saved, saved)
+                    except (OSError, Blocked):
+                        raise Blocked(f'Reconcile {target} with pending file at {root / RECOVERY / pending}')
+                    raise
+                backups[str(target)] = finish_instruction(folder, root, relative, before, content)
+    for root, relative, _, content in planned:
+        if instruction_bytes(root, relative) != content:
+            raise Blocked('Private instruction verification failed: ' + str(relative))
+    return backups
 
 
 def sync_source(config, brain, prior, brain_revision=None):
@@ -357,11 +643,11 @@ def sync_source(config, brain, prior, brain_revision=None):
         raise Blocked('Source is not on main; left untouched')
     head = git(repo, 'rev-parse', 'HEAD')
     verify_source(repo, head)
-    approved = release_record(brain, brain_revision)
+    revision = brain_revision or git(brain, 'rev-parse', 'HEAD')
+    approved = release_record(brain, revision)
     contexts = None
     private = []
     if config.get('private_context'):
-        revision = brain_revision or git(brain, 'rev-parse', 'HEAD')
         targets = config.get('private_context_targets', [h['context'] for h in config['harnesses']])
         if not isinstance(targets, list) or not targets or any(
                 target not in [h['context'] for h in config['harnesses']] for target in targets):
@@ -384,6 +670,7 @@ def sync_source(config, brain, prior, brain_revision=None):
         raise Blocked('Approved revision is not in published main')
     if not ancestor(repo, head, approved):
         raise Blocked('Installed source has local or newer commits; reconciliation required')
+    planned = private_instructions(config, brain, revision, head, approved)
     if head == approved and prior.get('revision') == approved and prior.get('status') == 'current' and not context_changed:
         verify_install(repo, config['harnesses'], contexts)
     else:
@@ -413,8 +700,16 @@ def sync_source(config, brain, prior, brain_revision=None):
         verify_source(repo, approved)
         verify_install(repo, config['harnesses'], {path: versions[:1] for path, versions in contexts.items()}
                        if contexts is not None else None)
-    return {'status': 'current', 'revision': approved, 'upstream_revision': latest,
-            'awaiting_review': latest != approved}
+    result = {'status': 'current', 'revision': approved, 'upstream_revision': latest,
+              'awaiting_review': latest != approved}
+    if planned:
+        if git(brain, 'rev-parse', 'HEAD') != revision:
+            raise Blocked('Brain changed during instruction installation')
+        backups = install_instructions(planned)
+        if backups:
+            result['private_instruction_backups'] = backups
+        result['private_instructions'] = len(planned)
+    return result
 
 def write_json(path, data):
     fd, name = tempfile.mkstemp(dir=path.parent, prefix='.status-')
@@ -537,6 +832,14 @@ def main():
                 status[name] = operation()
             except (Blocked, OSError, ValueError) as exc:
                 status[name] = {'status': 'blocked', 'reason': str(exc)}
+        errors = []
+        recovery = retained_instructions(config, errors)
+        if recovery:
+            status['borrowedfire']['private_instruction_recovery'] = recovery
+        if errors:
+            result = status['borrowedfire']
+            result['status'] = 'blocked'
+            result['reason'] = result.get('reason', '') + ' Cannot list instruction backups: ' + ', '.join(errors)
         if config.get('git_identity_policy'):
             try:
                 if any(status[key]['status'] != 'current' for key in ('prometheus', 'borrowedfire')):

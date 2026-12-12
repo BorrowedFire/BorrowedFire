@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Protect memory edits and prevent unreviewed or divergent software installation."""
+import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -16,6 +18,9 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('sync', Path(__file__).resolve().parents[1] / 'tools/sync-fleet.py')
 sync = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sync)
+
+requires_mac_rename = unittest.skipUnless(sys.platform == 'darwin', 'private installation uses macOS renameatx_np')
+
 
 class SyncTests(unittest.TestCase):
     def setUp(self):
@@ -72,7 +77,7 @@ class SyncTests(unittest.TestCase):
         self.git(self.brain, 'commit', '--allow-empty', '-m', 'release record')
 
     def private_fixture(self):
-        context = self.root / 'installed/AGENTS.md'
+        context = self.root / '.codex/AGENTS.md'
         context.parent.mkdir()
         skills = context.parent / 'skills'
         shutil.copytree(self.clone / 'skills', skills)
@@ -113,6 +118,637 @@ class SyncTests(unittest.TestCase):
         self.git(self.brain, 'commit', '-m', 'private instructions ' + label)
         return body
 
+    def instruction_fixture(self):
+        self.private_fixture()
+        environment = patch.dict(os.environ, {'CODEX_HOME': str(self.root / '.codex')})
+        environment.start()
+        self.addCleanup(environment.stop)
+        home = patch.object(Path, 'home', return_value=self.root)
+        home.start()
+        self.addCleanup(home.stop)
+        names = ['codex/commands/check.md', 'codex/skills/local/SKILL.md']
+        original = hashlib.sha256(b'original').hexdigest()
+        self.config['private_instructions'] = dict.fromkeys(names, original)
+        self.prior = {'status': 'current', 'revision': self.target}
+        self.sources = [self.brain / 'config/private-skills' / name for name in names]
+        for source in self.sources:
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b'---\nname: example\n---\nExact bytes\r\n\n')
+        self.git(self.brain, 'add', 'config/private-skills')
+        self.git(self.brain, 'commit', '-m', 'publish instructions')
+        return [self.root / ('.' + name) for name in names]
+
+    @requires_mac_rename
+    def test_instruction_restore_update_and_repeat_without_shared_reinstall(self):
+        command, skill = self.instruction_fixture()
+        result = sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(result['private_instructions'], 2)
+        self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
+        inode = command.stat().st_ino
+        other = skill.parent / 'reference.md'
+        other.write_text('keep')
+        skill.write_bytes(b'original')
+        sync.sync_source(self.config, self.brain, result)
+        self.assertEqual(skill.read_bytes(), self.sources[1].read_bytes())
+        self.assertEqual(command.stat().st_ino, inode)
+        self.sources[1].write_bytes(b'next version')
+        self.git(self.brain, 'commit', '-am', 'update only one private instruction')
+        sync.sync_source(self.config, self.brain, result)
+        self.assertEqual(skill.read_bytes(), b'next version')
+        self.assertEqual(other.read_text(), 'keep')
+        self.assertFalse((self.root / '.codex/installs').exists())
+
+    def test_instruction_edit_blocks_batch_before_release_or_file_writes(self):
+        command, skill = self.instruction_fixture()
+        skill.parent.mkdir()
+        skill.write_bytes(b'owner edit')
+        self.record(self.advance())
+        self.prior['private_instructions'] = 2
+        with self.assertRaisesRegex(sync.Blocked, 'local changes'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(self.git(self.clone, 'rev-parse', 'HEAD'), self.target)
+        self.assertFalse(command.exists())
+        self.assertEqual(skill.read_bytes(), b'owner edit')
+
+    def test_instruction_enrollment_rejects_redirects_and_collisions(self):
+        command, skill = self.instruction_fixture()
+        sources = self.config['private_instructions']
+        for path in ['codex/commands/../check.md', 'claude/commands/check.md',
+                     'codex/skills/demo/SKILL.md', 'codex/hooks.json']:
+            with self.subTest(path=path):
+                self.config['private_instructions'] = {path: '0' * 64}
+                with self.assertRaises(sync.Blocked):
+                    sync.sync_source(self.config, self.brain, self.prior)
+        self.config['private_instructions'] = sources
+        skill.parent.symlink_to(self.root)
+        with self.assertRaisesRegex(sync.Blocked, 'symlink'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+        self.assertFalse((self.root / 'SKILL.md').exists())
+        skill.parent.unlink()
+        self.sources[0].write_text('uncommitted')
+        with self.assertRaisesRegex(sync.Blocked, 'synchronized commit'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+
+    @requires_mac_rename
+    def test_relocated_codex_instructions_follow_enrollment(self):
+        command, _ = self.instruction_fixture()
+        moved = self.root / 'relocated'
+        (self.root / '.codex').rename(moved)
+        for harness in self.config['harnesses']:
+            for key, value in harness.items():
+                harness[key] = str(moved / Path(value).name)
+        with patch.dict(os.environ, {'CODEX_HOME': str(moved)}):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual((moved / 'commands/check.md').read_bytes(), self.sources[0].read_bytes())
+        self.assertFalse(command.exists())
+
+    def test_private_instructions_never_enter_a_synchronized_checkout(self):
+        command, _ = self.instruction_fixture()
+        for repo in (self.clone, self.brain):
+            with self.subTest(repo=repo):
+                command.parent.symlink_to(repo)
+                with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+                    sync.sync_source(self.config, self.brain, self.prior)
+                self.assertFalse((repo / command.name).exists())
+                command.parent.unlink()
+        self.clone.rename(command.parent)
+        self.config['source'] = str(command.parent)
+        with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+
+    @requires_mac_rename
+    def test_private_update_recognizes_pre_merge_main(self):
+        command, _ = self.instruction_fixture()
+        source = self.sources[0]
+        command.parent.mkdir()
+        command.write_bytes(source.read_bytes())
+        self.git(self.brain, 'switch', '-c', 'topic', 'HEAD^')
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b'second parent')
+        self.git(self.brain, 'add', str(source))
+        self.git(self.brain, 'commit', '-m', 'updated instruction')
+        self.git(self.brain, 'switch', 'main')
+        self.git(self.brain, 'merge', '--no-ff', '-X', 'theirs', '-m', 'adopt incoming version', 'topic')
+        sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), b'second parent')
+
+    @requires_mac_rename
+    def test_instruction_preserves_edits_on_either_side_of_rename(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        rename = sync.move_instruction
+        for timing in ('before', 'after'):
+            command.write_bytes(b'original')
+            def save(source, destination, **kwargs):
+                if kwargs.get('replace') and timing == 'before':
+                    command.write_bytes(b'edited')
+                rename(source, destination, **kwargs)
+                if kwargs.get('replace') and timing == 'after':
+                    command.write_bytes(b'edited')
+            with self.subTest(timing=timing), patch.object(sync, 'move_instruction', side_effect=save):
+                with self.assertRaises(sync.Blocked):
+                    sync.sync_source(self.config, self.brain, self.prior)
+                self.assertEqual(command.read_bytes(), b'edited')
+        self.assertCountEqual([Path(f).read_bytes() for f in sync.retained_instructions(self.config)],
+                              [b'edited', b'original'])
+
+    def test_instruction_checkout_hidden_by_ancestor_alias(self):
+        self.instruction_fixture()
+        alias = self.root / 'alias'
+        alias.symlink_to(self.clone / '.git')
+        moved = alias / 'relocated'
+        (self.root / '.codex').rename(moved)
+        for harness in self.config['harnesses']:
+            for key, value in harness.items():
+                harness[key] = str(moved / Path(value).name)
+        with patch.dict(os.environ, {'CODEX_HOME': str(moved)}):
+            with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+                sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse((moved / 'commands').exists())
+
+    def test_duplicate_physical_instruction_destinations_block_before_install(self):
+        self.instruction_fixture()
+        root = self.root / '.claude'
+        (self.root / '.codex').rename(root)
+        for harness in self.config['harnesses']:
+            for key, value in harness.items():
+                harness[key] = str(root / Path(value).name)
+        self.config['private_instructions']['claude/commands/check.md'] = '0' * 64
+        with patch.dict(os.environ, {'CODEX_HOME': str(root)}):
+            with self.assertRaisesRegex(sync.Blocked, 'target the same file'):
+                sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse((root / 'commands').exists())
+
+    @requires_mac_rename
+    def test_instruction_retains_saves_through_open_descriptors(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        move = sync.move_instruction
+        for timing in ('later', 'during'):
+            command.write_bytes(b'original')
+            with self.subTest(timing=timing), command.open('ab', buffering=0) as writer:
+                if timing == 'during':
+                    def save(source, destination, **kwargs):
+                        if not kwargs.get('replace'):
+                            writer.write(b' edit')
+                        move(source, destination, **kwargs)
+                    with patch.object(sync, 'move_instruction', side_effect=save):
+                        with self.assertRaisesRegex(sync.Blocked, 'Concurrent edit retained'):
+                            sync.sync_source(self.config, self.brain, self.prior)
+                    backup, = [Path(f) for f in sync.retained_instructions(self.config) if f.endswith('.pending')]
+                    with self.assertRaisesRegex(sync.Blocked, 'Reconcile'):
+                        sync.sync_source(self.config, self.brain, self.prior)
+                else:
+                    result = sync.sync_source(self.config, self.brain, self.prior)
+                    backup = Path(result['private_instruction_backups'][str(command.resolve())])
+                    writer.write(b' edit')
+                self.assertEqual(backup.read_bytes(), b'original edit')
+                self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
+
+    def test_recovery_cannot_write_to_a_checkout_next_to_the_target(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        recovery = command.parent.parent / sync.RECOVERY
+        self.clone.rename(recovery)
+        recovery.chmod(0o700)
+        self.config['source'] = str(recovery)
+        with self.assertRaisesRegex(sync.Blocked, 'inside a synchronized checkout'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), b'original')
+        self.assertEqual(self.git(recovery, 'status', '--porcelain'), '')
+
+    @requires_mac_rename
+    def test_package_link_created_during_parent_creation_cannot_receive_private_bytes(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        move = sync.move_instruction
+        foreign = self.clone / 'skills/demo'
+        before = sync.skill_entries(foreign)
+
+        def redirect(source, destination, **kwargs):
+            if destination == Path('skills/local'):
+                skill.parent.symlink_to(foreign)
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=redirect), \
+                patch.object(sync, 'staged_instruction') as publish:
+            with self.assertRaises((sync.Blocked, OSError)):
+                sync.sync_source(self.config, self.brain, self.prior)
+            publish.assert_not_called()
+        self.assertTrue(skill.parent.is_symlink())
+        self.assertEqual(sync.skill_entries(foreign), before)
+
+    @requires_mac_rename
+    def test_parent_moved_before_directory_creation_receives_nothing(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        moved = self.clone / 'moved'
+        move = sync.move_instruction
+
+        def relocate(source, destination, **kwargs):
+            if destination == Path('skills/local'):
+                skill.parent.parent.rename(moved)
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=relocate), self.assertRaises(FileNotFoundError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertTrue(moved.is_dir())
+        self.assertFalse((moved / 'local').exists())
+        self.assertEqual(list((command.parent.parent / sync.RECOVERY).iterdir()), [])
+
+    @requires_mac_rename
+    def test_long_command_backup_can_be_created_and_discovered(self):
+        command, _ = self.instruction_fixture()
+        command = command.with_name('x' * 210 + '.md')
+        name = 'codex/commands/' + command.name
+        self.config['private_instructions'] = {name: hashlib.sha256(b'original').hexdigest()}
+        source = self.sources[0].with_name(command.name)
+        self.sources[0].rename(source)
+        self.git(self.brain, 'add', 'config/private-skills')
+        self.git(self.brain, 'commit', '-m', 'rename command')
+        sync.sync_source(self.config, self.brain, self.prior)
+        command.write_bytes(b'original')
+        result = sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), source.read_bytes())
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(result['private_instruction_backups'][str(command.resolve())], saved)
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+
+    @requires_mac_rename
+    def test_overlapping_openclaw_home_does_not_hide_codex_recovery(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        self.config['openclaw_workspace'] = str(command.parent.parent)
+        self.config['harnesses'].append(self.config['harnesses'][0].copy())
+        move = sync.move_instruction
+
+        def collide(source, destination, **kwargs):
+            if destination == Path('skills/local/SKILL.md'):
+                raise FileExistsError('competing save')
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=collide), self.assertRaises(FileExistsError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+        self.assertFalse(skill.exists())
+        sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(sync.retained_instructions(self.config), [saved])
+
+    @requires_mac_rename
+    def test_moved_package_during_publish_cannot_receive_private_bytes(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        foreign = self.clone / 'skills/demo'
+        before = sync.skill_entries(foreign)
+        move = sync.move_instruction
+
+        def swap(source, destination, **kwargs):
+            if destination.name == skill.name:
+                skill.parent.rename(self.clone / 'moved')
+                skill.parent.symlink_to(foreign)
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=swap), self.assertRaises(OSError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(sync.skill_entries(foreign), before)
+        self.assertFalse((self.clone / 'moved/SKILL.md').exists())
+        self.assertEqual(self.git(self.clone, 'status', '--porcelain'), '')
+
+    @requires_mac_rename
+    def test_package_moves_before_exclusive_rename(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        moved = self.clone / 'moved'
+        move = sync.move_instruction
+
+        def swap(*args, **kwargs):
+            if args[1].name == skill.name:
+                skill.parent.rename(moved)
+            move(*args, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=swap), self.assertRaises(FileNotFoundError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse((moved / 'SKILL.md').exists())
+        self.assertEqual(self.git(self.clone, 'status', '--porcelain'), '')
+
+    @requires_mac_rename
+    def test_no_visible_reservation_can_be_moved_to_checkout(self):
+        command, _ = self.instruction_fixture()
+        move = sync.move_instruction
+        moved = self.clone / 'moved.md'
+
+        def relocate(source, destination, **kwargs):
+            if destination.name == command.name:
+                with self.assertRaises(FileNotFoundError):
+                    command.rename(moved)
+                staged = command.parent.parent / sync.RECOVERY / source
+                self.assertEqual(staged.read_bytes(), self.sources[0].read_bytes())
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=relocate) as publish:
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual([call.args[1].name for call in publish.call_args_list if call.args[0].endswith('.new')],
+                         [command.name, 'SKILL.md'])
+        self.assertFalse(moved.exists())
+        self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
+
+    @requires_mac_rename
+    def test_save_before_or_after_publication_stays_in_place(self):
+        command, _ = self.instruction_fixture()
+        move = sync.move_instruction
+        for timing in ('before', 'after'):
+            def save(source, destination, **kwargs):
+                if destination.name == command.name and timing == 'before':
+                    command.write_bytes(b'editor save')
+                move(source, destination, **kwargs)
+                if destination.name == command.name and timing == 'after':
+                    command.write_bytes(b'editor save')
+
+            with self.subTest(timing=timing), patch.object(sync, 'move_instruction', side_effect=save):
+                with self.assertRaises(FileExistsError if timing == 'before' else sync.Blocked):
+                    sync.sync_source(self.config, self.brain, self.prior)
+                self.assertEqual(command.read_bytes(), b'editor save')
+                self.assertEqual(list((command.parent.parent / sync.RECOVERY).iterdir()), [])
+                command.unlink()
+
+    @requires_mac_rename
+    def test_symlink_at_claim_is_returned_without_following_it(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        owner = self.root / 'owner'
+        owner.write_bytes(b'unchanged')
+        move = sync.move_instruction
+
+        def swap(source, destination, **kwargs):
+            if kwargs.get('replace'):
+                command.unlink()
+                command.symlink_to(owner)
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=swap), self.assertRaises(sync.Blocked):
+            sync.sync_source(self.config, self.brain, self.prior)
+        with self.assertRaisesRegex(sync.Blocked, 'symlink'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertTrue(command.is_symlink())
+        self.assertEqual(os.readlink(command), str(owner))
+        self.assertEqual(owner.read_bytes(), b'unchanged')
+        self.assertEqual(sync.retained_instructions(self.config), [])
+
+    @requires_mac_rename
+    def test_failed_staging_preserves_the_original_file(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        original = command.stat()
+        with patch.object(sync, 'staged_instruction', side_effect=OSError('no space')), self.assertRaises(OSError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertTrue(os.path.samestat(original, command.stat()))
+        self.assertEqual(command.read_bytes(), b'original')
+        self.assertEqual(sync.retained_instructions(self.config), [])
+
+    @requires_mac_rename
+    def test_symlink_return_cannot_overwrite_a_new_save(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        move = sync.move_instruction
+
+        def collision(source, destination, **kwargs):
+            if kwargs.get('replace'):
+                command.unlink()
+                command.symlink_to('owner')
+            else:
+                command.write_bytes(b'new save')
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=collision), self.assertRaises(FileExistsError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), b'new save')
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(os.readlink(saved), 'owner')
+
+    @requires_mac_rename
+    def test_recovery_uses_enrollment_when_codex_home_changes(self):
+        self.instruction_fixture()
+        moved = self.root / 'relocated'
+        (self.root / '.codex').rename(moved)
+        self.config['harnesses'] = [{'skills': str(moved / 'skills'), 'context': str(moved / 'AGENTS.md')}]
+        command = moved / 'commands/check.md'
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        with patch.dict(os.environ, {'CODEX_HOME': str(moved)}):
+            result = sync.sync_source(self.config, self.brain, self.prior)
+        saved, = result['private_instruction_backups'].values()
+        self.git(self.brain, 'remote', 'add', 'origin', str(self.brain))
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'), \
+                patch.object(sync, 'discovered_harnesses', return_value=[]):
+            self.assertEqual(sync.main(), 1)
+        result = json.loads((self.root / 'status.json').read_text())['borrowedfire']
+        self.assertIn('harness set changed', result['reason'])
+        self.assertEqual(result['private_instruction_recovery'], [saved])
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+
+    def test_unsupported_private_install_blocks_before_writing(self):
+        command, skill = self.instruction_fixture()
+        with patch.object(sys, 'platform', 'linux'), self.assertRaisesRegex(sync.Blocked, 'macOS'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+        self.assertFalse(skill.exists())
+        self.assertFalse((command.parent.parent / sync.RECOVERY).exists())
+
+    @requires_mac_rename
+    def test_claim_cannot_move_a_concurrent_directory_replacement(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        rename = sync.move_instruction
+
+        def swap(source, destination, **kwargs):
+            command.unlink()
+            command.mkdir()
+            (command / 'owner').write_bytes(b'keep')
+            rename(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=swap), self.assertRaises(OSError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual((command / 'owner').read_bytes(), b'keep')
+        self.assertEqual(sync.retained_instructions(self.config), [])
+
+    def test_inaccessible_recovery_does_not_hide_another_harness(self):
+        self.instruction_fixture()
+        self.config['private_instructions']['claude/commands/check.md'] = '0' * 64
+        recovery = self.root / '.claude' / sync.RECOVERY
+        recovery.mkdir(parents=True, mode=0o700)
+        self.config['harnesses'].append({'context': str(recovery.parent / 'CLAUDE.md'),
+                                         'skills': str(recovery.parent / 'skills')})
+        saved = recovery / ('commands+check.md.' + 'f' * 32 + '.previous')
+        saved.write_bytes(b'saved')
+        (self.root / '.codex' / sync.RECOVERY).touch()
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'):
+            for _ in range(2):
+                self.assertEqual(sync.main(), 1)
+                result = json.loads((self.root / 'status.json').read_text())['borrowedfire']
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIn('Cannot list instruction backups: codex', result['reason'])
+                self.assertEqual(result['private_instruction_recovery'], [str(saved.resolve())])
+
+    @requires_mac_rename
+    def test_rollback_keeps_claimed_edit_after_package_replaces_restored_copy(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        move = sync.move_instruction
+
+        def replace(source, destination, **kwargs):
+            if kwargs.get('replace'):
+                command.write_bytes(b'owner edit')
+            move(source, destination, **kwargs)
+            if not kwargs.get('replace'):
+                package = command.with_suffix('.update')
+                package.write_bytes(b'original')
+                os.replace(package, command)
+
+        with command.open('ab', buffering=0) as writer, patch.object(sync, 'move_instruction', side_effect=replace), \
+                self.assertRaises(sync.Blocked):
+            try:
+                sync.sync_source(self.config, self.brain, self.prior)
+            finally:
+                writer.write(b' and later edit')
+        self.assertEqual(command.read_bytes(), b'original')
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(Path(saved).read_bytes(), b'owner edit and later edit')
+
+    @requires_mac_rename
+    def test_failed_rollback_blocks_retry_without_status_until_reconciled(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        original = command.stat()
+        self.git(self.brain, 'remote', 'add', 'origin', str(self.brain))
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        status = self.root / 'status.json'
+        status.write_text(json.dumps({'borrowedfire': self.prior}))
+        move, stage = sync.move_instruction, sync.staged_instruction
+
+        def edit(source, destination, **kwargs):
+            if kwargs.get('replace'):
+                command.write_bytes(b'owner edit')
+            move(source, destination, **kwargs)
+
+        def full(folder, data):
+            if data == b'owner edit':
+                raise OSError(errno.ENOSPC, 'disk full')
+            return stage(folder, data)
+
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'):
+            with patch.object(sync, 'move_instruction', side_effect=edit), \
+                    patch.object(sync, 'staged_instruction', side_effect=full):
+                self.assertEqual(sync.main(), 1)
+            self.assertFalse(command.exists())
+            failure = json.loads(status.read_text())['borrowedfire']
+            saved, = failure['private_instruction_recovery']
+            self.assertTrue(saved.endswith('.pending'))
+            for content in (None, b'original', self.sources[0].read_bytes()):
+                status.unlink()
+                if content is not None:
+                    command.write_bytes(content)
+                self.assertEqual(sync.main(), 1)
+                result = json.loads(status.read_text())['borrowedfire']
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIn(str(command.resolve()), result['reason'])
+                self.assertIn(saved, result['reason'])
+                self.assertEqual(result['private_instruction_recovery'], [saved])
+                self.assertTrue(os.path.samestat(original, Path(saved).stat()))
+                self.assertEqual(Path(saved).read_bytes(), b'owner edit')
+                self.assertEqual(command.read_bytes() if command.exists() else None, content)
+                self.assertFalse(skill.exists())
+            # Simulate explicit reconciliation, retaining the edit outside updater storage.
+            archived = self.root / 'reconciled.md'
+            Path(saved).rename(archived)
+            self.assertEqual(sync.main(), 0)
+            self.assertEqual(archived.read_bytes(), b'owner edit')
+            self.assertEqual(skill.read_bytes(), self.sources[1].read_bytes())
+
+    @requires_mac_rename
+    def test_interrupted_claim_already_protects_the_displaced_inode(self):
+        command, _ = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        move = sync.move_instruction
+
+        def interrupt(source, destination, **kwargs):
+            move(source, destination, **kwargs)
+            if kwargs.get('replace'):
+                raise SystemExit(1)
+
+        with patch.object(sync, 'move_instruction', side_effect=interrupt), self.assertRaises(SystemExit):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertFalse(command.exists())
+        with self.assertRaisesRegex(sync.Blocked, 'Reconcile'):
+            sync.sync_source(self.config, self.brain, self.prior)
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+        self.assertFalse(command.exists())
+
+    @requires_mac_rename
+    def test_partial_install_reports_all_backups_on_failure_and_after_retry(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        self.git(self.brain, 'remote', 'add', 'origin', str(self.brain))
+        config = self.root / 'config.json'
+        config.write_text(json.dumps(dict(self.config, brain=str(self.brain))))
+        status = self.root / 'status.json'
+        status.write_text(json.dumps({'borrowedfire': self.prior}))
+        move = sync.move_instruction
+
+        def fail_second(source, destination, **kwargs):
+            if not kwargs.get('replace') and destination.name == skill.name:
+                raise FileExistsError('package collision')
+            move(source, destination, **kwargs)
+
+        with patch.object(sys, 'argv', ['sync', '--config', str(config)]), patch('builtins.print'):
+            with patch.object(sync, 'move_instruction', side_effect=fail_second):
+                self.assertEqual(sync.main(), 1)
+            failure = json.loads(status.read_text())['borrowedfire']
+            self.assertEqual(failure['status'], 'blocked')
+            saved, = failure['private_instruction_recovery']
+            self.assertEqual(Path(saved).read_bytes(), b'original')
+            self.assertFalse(skill.exists())
+            status.unlink()
+            self.assertEqual(sync.main(), 0)
+            result = json.loads(status.read_text())['borrowedfire']
+            self.assertEqual(result['private_instruction_recovery'], [saved])
+            self.assertNotIn('private_instruction_backups', result)
+            self.assertEqual(skill.read_bytes(), self.sources[1].read_bytes())
+
+    @requires_mac_rename
+    def test_instruction_change_during_install_is_preserved(self):
+        command, _ = self.instruction_fixture()
+        planned = sync.private_instructions(self.config, self.brain, self.git(self.brain, 'rev-parse', 'HEAD'),
+                                            self.target, self.target)
+        command.parent.mkdir()
+        command.write_bytes(b'edited while installing')
+        with self.assertRaisesRegex(sync.Blocked, 'changed during update'):
+            sync.install_instructions(planned)
+        self.assertEqual(command.read_bytes(), b'edited while installing')
+
     def test_scheduler_reinstallation_preserves_private_enrollment(self):
         home = self.root / 'home'
         (home / '.codex').mkdir(parents=True)
@@ -127,6 +763,7 @@ class SyncTests(unittest.TestCase):
             config = json.loads(path.read_text())
             config['private_context'] = 'config/agent-instructions.md'
             config['private_context_targets'] = [str(home / '.codex/AGENTS.md')]
+            config['private_instructions'] = {'codex/commands/check.md': '0' * 64}
             config['ci_lint_root'] = str(home / 'Developer')
             path.write_text(json.dumps(config))
             self.command(*args, '--interval', '600')

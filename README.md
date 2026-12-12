@@ -280,3 +280,47 @@ unknown local edits, including edits outside the managed block. A private-file c
 installation even when the reviewed software revision is unchanged. Status files cannot authorize
 instructions, and private contents are never copied into the public source checkout. Existing
 relative context symlinks survive atomic installation.
+
+### Private commands and skill files
+
+To enroll individual files on a Mac, add a `private_instructions` object to its existing
+updater config. Each key selects one file relative to `config/private-skills/` in the private
+brain. Each value is the SHA-256 of the unmodified file the host may encounter after a package
+update. Use the hash of the approved copy if there is no separate original.
+
+For example, `claude/commands/check.md` installs at `~/.claude/commands/check.md` and
+`codex/skills/<name>/SKILL.md` at `~/.codex/skills/<name>/SKILL.md`. Both layouts support enrolled
+Claude and Codex directories. A custom `CODEX_HOME` replaces `~/.codex`. Use lowercase letters,
+digits, underscores and hyphens for names, starting with a letter or digit. Shared skill names
+are reserved. Keep destinations outside both synchronized repositories.
+
+Commit and publish the reviewed private files before enabling the mapping. Every session check
+verifies their exact bytes, even when the software is current. It restores missing files and
+updates recognized originals or earlier published copies of the same file. Unknown edits, links
+and missing private sources block the update. Only one mapping can own a destination.
+The updater leaves sibling resources alone.
+
+Each replacement keeps the original file under the harness's owner-only
+`.borrowedfire-recovery` directory, outside package directories. Editors with the old file open
+can still save to it. Rollback restores a separate copy and leaves the original recoverable.
+The updater writes each complete file in private storage, then publishes it with an exclusive
+rename. A competing save blocks publication. Keep the destination and recovery directory on
+the same filesystem. Installation requires macOS support for `renameatx_np` with exclusive,
+no-follow and beneath-directory flags. If unavailable, the update blocks.
+
+The `borrowedfire.private_instruction_backups` entry maps replacements in a successful run to
+the previous files. Check `borrowedfire.private_instruction_recovery` for the retained paths
+after a partial failure or retry. The list is rebuilt from the configured homes, even when
+`CODEX_HOME` has changed or the last status receipt is missing.
+During replacement the original file has a `.pending` name derived from the SHA-256 of its
+harness-relative path. If publication or rollback leaves it pending, the next check blocks
+before installing any private files. The error identifies both paths. Stop editors still using
+the old file, compare both copies and preserve the desired edits. Move the pending file to a
+safe location outside the recovery folder after reconciliation. Never discard it to clear a
+warning. A missing status receipt cannot clear a pending file.
+
+A verified backup uses `+` for path separators, then a unique identifier and `.previous`. If the
+name would be too long, `sha256-` and the digest of the harness-relative path replace the path label. Backups
+remain until you reconcile them. A check that changes nothing creates no backup.
+A successful check reports the verified file count under `borrowedfire.private_instructions`.
+Remove a key to stop managing that file. The installed copy stays in place.
