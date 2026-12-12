@@ -323,21 +323,81 @@ class SyncTests(unittest.TestCase):
         command, skill = self.instruction_fixture()
         command.parent.mkdir()
         command.write_bytes(self.sources[0].read_bytes())
-        mkdir = os.mkdir
+        move = sync.move_instruction
         foreign = self.clone / 'skills/demo'
         before = sync.skill_entries(foreign)
 
-        def redirect(name, *args, **kwargs):
-            if name == 'local':
+        def redirect(source, destination, **kwargs):
+            if destination == Path('skills/local'):
                 skill.parent.symlink_to(foreign)
-            return mkdir(name, *args, **kwargs)
+            move(source, destination, **kwargs)
 
-        with patch.object(sync.os, 'mkdir', side_effect=redirect), patch.object(sync, 'staged_instruction') as publish:
+        with patch.object(sync, 'move_instruction', side_effect=redirect), \
+                patch.object(sync, 'staged_instruction') as publish:
             with self.assertRaises((sync.Blocked, OSError)):
                 sync.sync_source(self.config, self.brain, self.prior)
             publish.assert_not_called()
         self.assertTrue(skill.parent.is_symlink())
         self.assertEqual(sync.skill_entries(foreign), before)
+
+    @requires_mac_rename
+    def test_parent_moved_before_directory_creation_receives_nothing(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(self.sources[0].read_bytes())
+        moved = self.clone / 'moved'
+        move = sync.move_instruction
+
+        def relocate(source, destination, **kwargs):
+            if destination == Path('skills/local'):
+                skill.parent.parent.rename(moved)
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=relocate), self.assertRaises(FileNotFoundError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        self.assertTrue(moved.is_dir())
+        self.assertFalse((moved / 'local').exists())
+        self.assertEqual(list((command.parent.parent / sync.RECOVERY).iterdir()), [])
+
+    @requires_mac_rename
+    def test_long_command_backup_can_be_created_and_discovered(self):
+        command, _ = self.instruction_fixture()
+        command = command.with_name('x' * 210 + '.md')
+        name = 'codex/commands/' + command.name
+        self.config['private_instructions'] = {name: hashlib.sha256(b'original').hexdigest()}
+        source = self.sources[0].with_name(command.name)
+        self.sources[0].rename(source)
+        self.git(self.brain, 'add', 'config/private-skills')
+        self.git(self.brain, 'commit', '-m', 'rename command')
+        sync.sync_source(self.config, self.brain, self.prior)
+        command.write_bytes(b'original')
+        result = sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(command.read_bytes(), source.read_bytes())
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(result['private_instruction_backups'][str(command.resolve())], saved)
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+
+    @requires_mac_rename
+    def test_overlapping_openclaw_home_does_not_hide_codex_recovery(self):
+        command, skill = self.instruction_fixture()
+        command.parent.mkdir()
+        command.write_bytes(b'original')
+        self.config['openclaw_workspace'] = str(command.parent.parent)
+        self.config['harnesses'].append(self.config['harnesses'][0].copy())
+        move = sync.move_instruction
+
+        def collide(source, destination, **kwargs):
+            if destination == Path('skills/local/SKILL.md'):
+                raise FileExistsError('competing save')
+            move(source, destination, **kwargs)
+
+        with patch.object(sync, 'move_instruction', side_effect=collide), self.assertRaises(FileExistsError):
+            sync.sync_source(self.config, self.brain, self.prior)
+        saved, = sync.retained_instructions(self.config)
+        self.assertEqual(Path(saved).read_bytes(), b'original')
+        self.assertFalse(skill.exists())
+        sync.sync_source(self.config, self.brain, self.prior)
+        self.assertEqual(sync.retained_instructions(self.config), [saved])
 
     @requires_mac_rename
     def test_moved_package_during_publish_cannot_receive_private_bytes(self):
@@ -349,8 +409,9 @@ class SyncTests(unittest.TestCase):
         move = sync.move_instruction
 
         def swap(source, destination, **kwargs):
-            skill.parent.rename(self.clone / 'moved')
-            skill.parent.symlink_to(foreign)
+            if destination.name == skill.name:
+                skill.parent.rename(self.clone / 'moved')
+                skill.parent.symlink_to(foreign)
             move(source, destination, **kwargs)
 
         with patch.object(sync, 'move_instruction', side_effect=swap), self.assertRaises(OSError):
@@ -368,7 +429,8 @@ class SyncTests(unittest.TestCase):
         move = sync.move_instruction
 
         def swap(*args, **kwargs):
-            skill.parent.rename(moved)
+            if args[1].name == skill.name:
+                skill.parent.rename(moved)
             move(*args, **kwargs)
 
         with patch.object(sync, 'move_instruction', side_effect=swap), self.assertRaises(FileNotFoundError):
@@ -392,7 +454,8 @@ class SyncTests(unittest.TestCase):
 
         with patch.object(sync, 'move_instruction', side_effect=relocate) as publish:
             sync.sync_source(self.config, self.brain, self.prior)
-        self.assertEqual(publish.call_count, 2)
+        self.assertEqual([call.args[1].name for call in publish.call_args_list if call.args[0].endswith('.new')],
+                         [command.name, 'SKILL.md'])
         self.assertFalse(moved.exists())
         self.assertEqual(command.read_bytes(), self.sources[0].read_bytes())
 

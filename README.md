@@ -312,7 +312,8 @@ The `borrowedfire.private_instruction_backups` entry maps replacements in a succ
 the previous files. Check `borrowedfire.private_instruction_recovery` for the retained paths
 after a partial failure or retry. The list is rebuilt from the configured homes, even when
 `CODEX_HOME` has changed or the last status receipt is missing.
-The filename uses `+` for path separators, then a unique identifier and `.previous`. Backups
+The filename uses `+` for path separators, then a unique identifier and `.previous`. If the
+name would be too long, `sha256-` and the digest of the harness-relative path replace the path label. Backups
 remain until you reconcile them. A check that changes nothing creates no backup.
 A successful check reports the verified file count under `borrowedfire.private_instructions`.
 Remove a key to stop managing that file. The installed copy stays in place.

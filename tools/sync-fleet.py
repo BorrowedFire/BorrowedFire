@@ -419,18 +419,13 @@ RECOVERY = '.borrowedfire-recovery'
 
 
 @contextmanager
-def instruction_directory(root, relative, create=False):
+def instruction_directory(root, relative):
     """Pin every component. A package can replace a directory between planning and install."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
         fd = os.open(root.anchor, flags)
         stack.callback(os.close, fd)
-        for index, part in enumerate((root / relative).parts[1:], 1):
-            if create and index >= len(root.parts):
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
+        for part in (root / relative).parts[1:]:
             fd = os.open(part, flags, dir_fd=fd)
             stack.callback(os.close, fd)
         yield fd
@@ -442,12 +437,17 @@ def retained_instructions(config, errors=None):
     if not isinstance(entries, dict) or not entries:
         return []
     paths = set()
-    for harness in config['harnesses']:
+    harnesses = config['harnesses']
+    # Discovery appends OpenClaw last. Exclude that entry, not an overlapping Codex home.
+    workspace = config.get('openclaw_workspace')
+    if workspace and harnesses and Path(harnesses[-1]['skills']).parent == Path(workspace):
+        harnesses = harnesses[:-1]
+    for harness in harnesses:
         context = Path(harness['context'])
         app = {'AGENTS.md': 'codex', 'CLAUDE.md': 'claude'}.get(context.name)
         root = Path(harness['skills']).parent
         if (not app or not any(k.startswith(app + '/') for k in entries)
-                or not root.is_absolute() or str(root) == config.get('openclaw_workspace')):
+                or not root.is_absolute()):
             continue
         try:
             if root.is_symlink():
@@ -493,6 +493,48 @@ def move_instruction(source, destination, *, src_dir_fd, dst_dir_fd, replace=Fal
         raise OSError(code, os.strerror(code), str(destination))
 
 
+@contextmanager
+def instruction_storage(root):
+    with instruction_directory(root, Path()) as home:
+        try:
+            os.mkdir(RECOVERY, 0o700, dir_fd=home)
+        except FileExistsError:
+            pass
+        with instruction_directory(root, RECOVERY) as folder:
+            storage = os.fstat(folder)
+            if storage.st_uid != os.geteuid() or storage.st_mode & 0o077:
+                raise Blocked('Private recovery directory must be owner-only')
+            yield home, folder
+
+
+def ensure_instruction_parents(root, relative, home, folder):
+    # Publish missing directories with the same path constraints as files.
+    # Never mkdir through a package descriptor that might have moved.
+    for parent in reversed(relative.parents):
+        if parent == Path():
+            continue
+        try:
+            with instruction_directory(root, parent):
+                continue
+        except FileNotFoundError:
+            pass
+        staged = uuid.uuid4().hex + '.dir'
+        os.mkdir(staged, 0o700, dir_fd=folder)
+        try:
+            move_instruction(staged, parent, src_dir_fd=folder, dst_dir_fd=home)
+        except (OSError, Blocked):
+            os.rmdir(staged, dir_fd=folder)
+            raise
+
+
+def backup_name(folder, relative):
+    label = '+'.join(relative.parts)
+    suffix = '.' + uuid.uuid4().hex + '.previous'
+    if len(label + suffix) > os.fpathconf(folder, 'PC_NAME_MAX'):
+        label = 'sha256-' + hashlib.sha256(str(relative).encode()).hexdigest()
+    return label + suffix
+
+
 def claim_instruction(folder, home, relative, previous):
     # A directory cannot be renamed over a regular file, even if swapped in at rename time.
     os.close(os.open(previous, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
@@ -532,17 +574,13 @@ def install_instructions(planned):
         target = root / relative
         if instruction_bytes(root, relative) != before:
             raise Blocked('Private instruction changed during update: ' + str(target))
-        with instruction_directory(root, Path()) as home, \
-                instruction_directory(root, relative.parent, create=True), \
-                instruction_directory(root, RECOVERY, create=True) as folder:
-            storage = os.fstat(folder)
-            if storage.st_uid != os.geteuid() or storage.st_mode & 0o077:
-                raise Blocked('Private recovery directory must be owner-only')
+        with instruction_storage(root) as (home, folder):
+            ensure_instruction_parents(root, relative, home, folder)
             with staged_instruction(folder, content) as staged:
                 if before is None:
                     move_instruction(staged, relative, src_dir_fd=folder, dst_dir_fd=home)
                     continue
-                previous = '+'.join(relative.parts) + '.' + uuid.uuid4().hex + '.previous'
+                previous = backup_name(folder, relative)
                 location = str(root / RECOVERY / previous)
                 claim_instruction(folder, home, relative, previous)
                 try:
