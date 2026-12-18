@@ -36,5 +36,7 @@ jobs:
         run: python3 -B tests/test-ci-lint.py
       - name: Secret guard hooks, redactor and bf-secret (fake secret reader)
         run: python3 -B tests/test-secret-guard.py
+      - name: Host guard rules, override and degraded mode (fixture policy)
+        run: python3 -B tests/test-host-guard.py
       - name: bf-assist status, hooks and gates (sandbox HOME, fake gh)
         run: python3 -B tests/test-bf-assist.py
