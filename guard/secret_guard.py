@@ -86,6 +86,10 @@ class Cmd:
         self.words, self.redirs = [], []
 
 
+class Background(list):
+    """A pipeline ended by a single '&': it runs in a background subshell."""
+
+
 class Group:
     def __init__(self, body, subshell=False):
         self.body, self.redirs, self.subshell = body, [], subshell
@@ -165,11 +169,12 @@ class Parser:
                 self.i += 1
                 continue
             if c in ';&':
+                background = c == '&' and self.peek(1) not in ('&', ';')
                 self.i += 1
                 while self.peek() and self.peek() in ';&':
                     self.i += 1
                 if stages:
-                    pipelines.append(stages)
+                    pipelines.append(Background(stages) if background else stages)
                     stages = []
                 continue
             if c == '|':
@@ -1284,20 +1289,19 @@ DEGRADED_RUNNERS = {'sudo', 'doas', 'env', 'nice', 'nohup', 'time', 'command', '
 
 
 def degraded_command_positions(words, names):
-    """Indexes of the words a shell runs as programs: the first word after assignments, and the
-    first word after each runner such as sudo or env (runner flags are skipped)."""
-    positions, i = set(), 0
-    while i < len(words) and not words[i].quoted and re.match(r'[A-Za-z_][A-Za-z0-9_]*=',
-                                                              words[i].text):
+    """Indexes of the words a shell may run as programs: the first word after reserved words and
+    assignments, and, after a runner such as sudo or env, every later word (a runner's option
+    values cannot be told from its command without knowing each runner)."""
+    i = 0
+    while i < len(words) and (
+            (not words[i].quoted and words[i].text in RESERVED) or
+            re.match(r'[A-Za-z_][A-Za-z0-9_]*\+?=', words[i].text)):
         i += 1
-    while i < len(words):
-        positions.add(i)
-        if names[i] not in DEGRADED_RUNNERS:
-            break
-        i += 1
-        while i < len(words) and (words[i].text.startswith('-') or '=' in words[i].text):
-            i += 1
-    return positions
+    if i >= len(words):
+        return set()
+    if names[i] in DEGRADED_RUNNERS:
+        return set(range(i, len(words)))
+    return {i}
 
 
 def degraded_shell(tree, command, depth=0):

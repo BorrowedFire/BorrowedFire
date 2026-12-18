@@ -261,9 +261,28 @@ MUST_PASS = [
     ('U2', bash('rg -efoo src')),
     ('U2', bash('grep -rn -e foo src')),
     ('U2', bash('(cd ~/Developer && git status)')),
+    ('U2', bash('find / -maxdepth 6 -maxdepth 1 -name x')),
+    ('U2', bash('env -C src rg foo')),
+    ('U2', bash('grep -nA3 foo README.md')),
+    ('U2', bash('grep -r --color foo ~/Developer/example/app', cwd=HOME)),
+    ('U2', bash('sleep 1 & git status')),
+    ('U2', tool('mcp__xcode__XcodeRead', filePath=REPO + '/README.md')),
 ]
 
 EXTRA_BLOCK = [
+    # Review batch 2: the tracked directory and depth limits.
+    ('U2', 'search', bash('grep -rA3 foo /')),
+    ('U2', 'search', bash('grep -rm1 foo', cwd=HOME)),
+    ('U2', 'search', bash('grep -r --color foo /')),
+    ('U2', 'search', bash('env -C / find . -name x')),
+    ('U2', 'search', bash('sudo -D / find . -name x')),
+    ('U2', 'keychain', bash('env --chdir=' + HOME + ' cat Library/Keychains/login.keychain-db')),
+    ('U2', 'search', bash('cd /tmp | cat; find . -name x', cwd=HOME)),
+    ('U2', 'search', bash('cd /tmp & find . -name x', cwd=HOME)),
+    ('U2', 'search', bash("eval 'cd /'; find . -name x")),
+    ('U2', 'search', bash('find / -maxdepth 1 -maxdepth 6 -name x')),
+    ('U2', 'search', bash('rg --max-depth 1 --max-depth 6 foo /')),
+    ('U2', 'keychain', tool('mcp__xcode__XcodeRead', filePath=HOME + '/Library/Keychains/login.keychain-db')),
     # Review batch 1.
     ('U3', 'power', bash('osascript -e \'tell application "System Events" to «event aevtrest»\'')),
     ('U2', 'search', bash('(cd /tmp); find . -name x', cwd=HOME)),
@@ -437,6 +456,11 @@ class Override(Guard):
         self.assertEqual(self.pre(bash('./scripts/ci-local.sh'))[0], 2)
         self.assertEqual(self.pre(bash('npx expo run:ios \ud800'))[0], 2)
 
+    def test_tool_ack_is_bound_to_the_working_directory(self):
+        rule, print_ = self.blocked(tool('Grep', pattern='x', cwd=HOME))
+        self.assertEqual(self.ack(rule, print_, 'ok')[0], 0)
+        self.assertEqual(self.pre(tool('Grep', pattern='x', cwd='/'))[0], 2)
+
     def test_one_block_supports_one_ack(self):
         rule, print_ = self.blocked(bash('sudo reboot'))
         self.assertEqual(self.ack(rule, print_, 'ok')[0], 0)
@@ -498,7 +522,8 @@ class Degraded(Guard):
                    tool('Read', file_path=HOME + '/Library/Keychains/login.keychain-db'),
                    tool('Grep', pattern='x', path=REPO), tool('mcp__xcode__BuildProject'),
                    bash("'reboot'"), bash('"/sbin/reboot"'), bash("sudo 'shutdown' -r now"),
-                   bash("'xcodebuild' test")]
+                   bash("'xcodebuild' test"), bash("sudo -u root 'reboot'"),
+                   bash("if true; then 'reboot'; fi")]
         allowed = [bash('git status'), bash('python3 scripts/check.py'),
                    bash('git commit -m "find and xcodebuild"'), bash("echo 'reboot'"),
                    tool('Read', file_path=REPO + '/README.md'), tool('mcp__other__thing')]

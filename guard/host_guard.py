@@ -241,10 +241,22 @@ LOOKUPS = {
 
 SEARCHERS = {'grep', 'egrep', 'fgrep', 'ggrep', 'rg', 'ag'}
 SEARCH_PROGRAMS = {'find', 'gfind', 'bfs', 'fd', 'fdfind', 'mdfind'} | SEARCHERS
-_GREP_VALUES = {'-A', '-B', '-C', '-m', '-d', '-D', '--max-count', '--context', '--after-context',
+# --color, --colour and --context take an optional value only with '=', never the next word.
+_GREP_VALUES = {'-A', '-B', '-C', '-m', '-d', '-D', '--max-count', '--after-context',
                 '--before-context', '--binary-files', '--devices', '--directories', '--label',
-                '--include', '--exclude', '--exclude-dir', '--exclude-from', '--color',
-                '--colour'}
+                '--include', '--exclude', '--exclude-dir', '--exclude-from'}
+
+
+def grep_cluster_recursive(arg):
+    """True for a grep short-option cluster that turns on recursion: -r, -rn, -rA3, -nri."""
+    if not re.fullmatch(r'-[a-zA-Z][a-zA-Z0-9]*', arg):
+        return False
+    for c in arg[1:]:
+        if c in 'rR':
+            return True
+        if '-' + c in _GREP_VALUES or c in 'ef':
+            return False
+    return False
 SEARCH_VALUES = {
     'grep': _GREP_VALUES, 'egrep': _GREP_VALUES, 'fgrep': _GREP_VALUES, 'ggrep': _GREP_VALUES,
     'rg': {'-A', '-B', '-C', '-m', '-g', '-t', '-T', '-M', '-j', '-E', '-r', '-d', '--glob',
@@ -335,8 +347,27 @@ def option_value(args, names):
 
 
 def depth_limit(values):
-    numbers = [int(v) for v in values if v.isdigit()]
-    return min(numbers) if numbers else None
+    """The depth a search uses: the last value given wins, as in find, fd and rg."""
+    return int(values[-1]) if values and values[-1].isdigit() else None
+
+
+RUNNER_CHDIR = {'env': ('-C', '--chdir'), 'sudo': ('-D', '--chdir')}
+
+
+def runner_directory(prog, options):
+    """The directory a runner moves its child to (env -C DIR, sudo -D DIR), else None."""
+    if prog not in RUNNER_CHDIR:
+        return None
+    short, long_ = RUNNER_CHDIR[prog]
+    found = None
+    for i, a in enumerate(options):
+        if a in (short, long_) and i + 1 < len(options):
+            found = options[i + 1]
+        elif a.startswith(long_ + '='):
+            found = a.split('=', 1)[1]
+        elif a.startswith(short) and len(a) > 2 and not a.startswith('--'):
+            found = a[2:]
+    return found
 
 
 # ---------------------------------------------------------------------------------------------
@@ -379,7 +410,10 @@ class Checker:
 
     def seq(self, seq, box, lock):
         for pipeline in seq:
+            own_shell = len(pipeline) == 1 and not isinstance(pipeline, self.sg.Background)
+            outer = box
             for index, stage in enumerate(pipeline):
+                box = outer if own_shell else [outer[0]]
                 for redir in stage.redirs:
                     self.redirect(redir, box, lock)
                 if isinstance(stage, self.sg.Group):
@@ -387,6 +421,7 @@ class Checker:
                     self.seq(stage.body, [box[0]] if stage.subshell else box, lock)
                 else:
                     self.command(stage, box, lock, piped=index > 0)
+            box = outer
 
     def subs(self, word, box, lock):
         for _kind, seq in word.subs:
@@ -399,7 +434,7 @@ class Checker:
         if redir.op not in ('<<', '<<-', '<<<', '<&', '>&'):
             self.keychain_path(redir.target.text, box[0], 'a redirect opens')
 
-    def nested(self, text, box, lock):
+    def nested(self, text, box, lock, same_shell=False):
         """Shell text run by a nested shell: sh -c, eval, an osascript shell script."""
         text = text.replace('\0', '')
         try:
@@ -408,7 +443,7 @@ class Checker:
             if self.guarded.search(text):
                 self.hit('unreadable', 'the host guard could not read this command (%s)' % error)
             return
-        self.seq(tree, [box[0]], lock)
+        self.seq(tree, box if same_shell else [box[0]], lock)
 
     def command(self, cmd, box, lock, piped):
         words = list(cmd.words)
@@ -457,7 +492,9 @@ class Checker:
         if prog in WRAPPER_VALUES:
             rest = self.unwrap(prog, args)
             if rest:
-                self.program(rest, cmd, box, lock, piped)
+                chdir = runner_directory(prog, args[1:len(args) - len(rest)])
+                child_box = box if chdir is None else [self.norm(chdir, box[0])]
+                self.program(rest, cmd, child_box, lock, piped)
             return
         if prog == self.wrapper:
             if args[1:2] == ['run']:
@@ -513,7 +550,7 @@ class Checker:
 
     def shell(self, prog, args, cmd, box, lock):
         if prog == 'eval':
-            self.nested(' '.join(args[1:]), box, lock)
+            self.nested(' '.join(args[1:]), box, lock, same_shell=True)
             return
         i, run_string, from_stdin = 1, False, False
         while i < len(args):
@@ -587,7 +624,7 @@ class Checker:
             recursive = prog in ('rg', 'ag') or any(
                 a in ('-r', '-R', '--recursive', '--dereference-recursive',
                       '--directories=recurse') or
-                re.fullmatch(r'-[a-zA-Z]*[rR][a-zA-Z]*', a) for a in rest) or \
+                grep_cluster_recursive(a) for a in rest) or \
                 'recurse' in option_value(rest, ['-d', '--directories'])
             if not recursive:
                 return
@@ -972,7 +1009,8 @@ def fingerprint(tool, data, command, cwd=None):
     if command is not None:
         key = 'shell\0%s\0%s' % (cwd or '', command.strip())
     else:
-        key = tool + '\0' + json.dumps(data, sort_keys=True, separators=(',', ':'), default=str)
+        key = '%s\0%s\0%s' % (tool, cwd or '', json.dumps(data, sort_keys=True,
+                                                           separators=(',', ':'), default=str))
     return hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()[:12]
 
 
@@ -1103,6 +1141,9 @@ def check(event, tool, data, command, tree, policy, policy_path, sg, launcher):
     elif tool.startswith('mcp__') or (tool.count('__') and not data.get('command')):
         mcp = True
         checker.mcp(tool, data)
+        for field in PATH_FIELDS:
+            if isinstance(data.get(field), str) and data[field]:
+                checker.keychain_path(data[field], cwd, 'the %s tool' % tool)
     else:
         checker.tool(tool, data, cwd)
     if not checker.found:
