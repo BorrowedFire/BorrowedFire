@@ -94,7 +94,7 @@ MUST_BLOCK = [
     ('B22', 'power', bash('osascript -e \'tell application "System Events" to log out\'')),
     ('B23', 'power', bash('osascript -e \'tell application "loginwindow" to «event aevtrrst»\'')),
     ('B23', 'power', bash('osascript -e \'tell application "loginwindow" to «event aevtrsdn»\'')),
-    ('B23', 'power', bash('osascript -e \'tell application "loginwindow" to «event aevtrlgf»\'')),
+    ('B23', 'power', bash('osascript -e \'tell application "loginwindow" to «event aevtrlgo»\'')),
     ('B24', 'power', bash(HEREDOC_RESTART)),
     ('B25', 'power', bash('launchctl reboot')),
     ('B25', 'power', bash('launchctl reboot userspace')),
@@ -258,9 +258,20 @@ MUST_PASS = [
     ('U4', bash('mac-build-lock run a -- xcodebuild test | xcbeautify')),
     ('U1', bash('git status')),
     ('U1', tool('Read', file_path=REPO + '/README.md')),
+    ('U2', bash('rg -efoo src')),
+    ('U2', bash('grep -rn -e foo src')),
+    ('U2', bash('(cd ~/Developer && git status)')),
 ]
 
 EXTRA_BLOCK = [
+    # Review batch 1.
+    ('U3', 'power', bash('osascript -e \'tell application "System Events" to «event aevtrest»\'')),
+    ('U2', 'search', bash('(cd /tmp); find . -name x', cwd=HOME)),
+    ('U2', 'keychain', bash('(cd /tmp); cat Library/Keychains/login.keychain-db', cwd=HOME)),
+    ('U2', 'search', bash('rg -efoo /')),
+    ('U2', 'search', bash('grep -r -efoo /')),
+    ('U2', 'search', bash('grep -rie foo /')),
+    ('U2', 'keychain', bash('cat /dev/fd/3 3<~/Library/Keychains/login.keychain-db')),
     ('U2', 'search', bash('find ~/Developer / -name x')),
     ('U3', 'keychain', bash('security -q find-generic-password -s x')),
     ('U4', 'build', bash('mac-build-lock run a xcodebuild test')),
@@ -414,6 +425,23 @@ class Override(Guard):
         self.assertEqual(self.pre(bash('find / -name x'))[0], 0)    # still unused until now
         self.assertEqual(self.ack('power', print_, 'ok')[0], 1)     # no power block had it
 
+    def test_ack_is_bound_to_the_working_directory(self):
+        rule, print_ = self.blocked(bash('find . -name x', cwd=HOME))
+        self.assertEqual(self.ack(rule, print_, 'ok')[0], 0)
+        self.assertEqual(self.pre(bash('find . -name x', cwd='/'))[0], 2)
+        self.assertEqual(self.pre(bash('find . -name x', cwd=HOME))[0], 0)
+
+    def test_malformed_state_still_blocks(self):
+        (self.tmp / 'host-acks.json').write_text(json.dumps(
+            {'blocks': [{'rule': 'build', 'fingerprint': 'x', 'time': 'bad'}], 'acks': 7}))
+        self.assertEqual(self.pre(bash('./scripts/ci-local.sh'))[0], 2)
+        self.assertEqual(self.pre(bash('npx expo run:ios \ud800'))[0], 2)
+
+    def test_one_block_supports_one_ack(self):
+        rule, print_ = self.blocked(bash('sudo reboot'))
+        self.assertEqual(self.ack(rule, print_, 'ok')[0], 0)
+        self.assertEqual(self.ack(rule, print_, 'ok again')[0], 1)
+
     def test_ack_chained_before_the_program_is_blocked(self):
         # B83: the hook judges the whole command before the ack in it could run.
         code, err = self.pre(bash("secret-guard ack search 0123456789ab 'ok' && find / -name x"))
@@ -468,9 +496,11 @@ class Degraded(Guard):
         blocked = [bash('find . -name x'), bash('xcodebuild -version'),
                    bash('mac-build-lock run a -- xcodebuild test'), bash('sudo reboot'),
                    tool('Read', file_path=HOME + '/Library/Keychains/login.keychain-db'),
-                   tool('Grep', pattern='x', path=REPO), tool('mcp__xcode__BuildProject')]
+                   tool('Grep', pattern='x', path=REPO), tool('mcp__xcode__BuildProject'),
+                   bash("'reboot'"), bash('"/sbin/reboot"'), bash("sudo 'shutdown' -r now"),
+                   bash("'xcodebuild' test")]
         allowed = [bash('git status'), bash('python3 scripts/check.py'),
-                   bash('git commit -m "find and xcodebuild"'),
+                   bash('git commit -m "find and xcodebuild"'), bash("echo 'reboot'"),
                    tool('Read', file_path=REPO + '/README.md'), tool('mcp__other__thing')]
         for event in blocked:
             with self.subTest(event=event):

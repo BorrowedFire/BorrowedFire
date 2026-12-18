@@ -87,8 +87,8 @@ class Cmd:
 
 
 class Group:
-    def __init__(self, body):
-        self.body, self.redirs = body, []
+    def __init__(self, body, subshell=False):
+        self.body, self.redirs, self.subshell = body, [], subshell
 
 
 META = set(';&|()<>\n')
@@ -203,7 +203,7 @@ class Parser:
             return node
         if c == '(':
             self.i += 1
-            node = Group(self.seq(')'))
+            node = Group(self.seq(')'), subshell=True)
             if self.peek() != ')':
                 raise ParseError('unclosed (')
             self.i += 1
@@ -1278,6 +1278,28 @@ def degraded(tool, data, command, tree, broken, error):
             'the owner.' % (HOST_HEADER, broken, type(error).__name__, str(error)[:200], reason))
 
 
+DEGRADED_RUNNERS = {'sudo', 'doas', 'env', 'nice', 'nohup', 'time', 'command', 'builtin',
+                    'exec', 'xcrun', 'taskpolicy', 'caffeinate', 'timeout', 'gtimeout', 'arch',
+                    'stdbuf', 'xargs', 'noglob', 'nocorrect'}
+
+
+def degraded_command_positions(words, names):
+    """Indexes of the words a shell runs as programs: the first word after assignments, and the
+    first word after each runner such as sudo or env (runner flags are skipped)."""
+    positions, i = set(), 0
+    while i < len(words) and not words[i].quoted and re.match(r'[A-Za-z_][A-Za-z0-9_]*=',
+                                                              words[i].text):
+        i += 1
+    while i < len(words):
+        positions.add(i)
+        if names[i] not in DEGRADED_RUNNERS:
+            break
+        i += 1
+        while i < len(words) and (words[i].text.startswith('-') or '=' in words[i].text):
+            i += 1
+    return positions
+
+
 def degraded_shell(tree, command, depth=0):
     if tree is None:
         return 'this unreadable command' if DEGRADED_WORDS.search(command) else None
@@ -1301,8 +1323,9 @@ def degraded_shell(tree, command, depth=0):
                     found = degraded_shell(seq, '', depth)
                     if found:
                         return found
+            command_at = degraded_command_positions(stage.words, names)
             for index, (word, name) in enumerate(zip(stage.words, names)):
-                if not word.quoted and (name in DEGRADED_PROGRAMS or (
+                if (not word.quoted or index in command_at) and (name in DEGRADED_PROGRAMS or (
                         name == 'swift' and texts[index + 1:index + 2] == ['test']) or (
                         name == 'launchctl' and set(texts[index + 1:]) & {'reboot', 'bootout'})):
                     return name

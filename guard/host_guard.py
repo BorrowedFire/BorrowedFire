@@ -271,7 +271,7 @@ POWER_TELL = re.compile(r'(?i)\btell\s+(?:application|app)\s+(?:id\s+)?"(?:syste
                         r'loginwindow|com\.apple\.systemevents|com\.apple\.finder|'
                         r'com\.apple\.loginwindow)"')
 POWER_VERB = re.compile(r'(?i)\b(?:restart|shut\s*down|log\s*out)\b')
-POWER_EVENT = re.compile(r'(?i)aevt(?:rrst|rsdn|rlgf|logo|shut)|kAE(?:Restart|ShutDown|'
+POWER_EVENT = re.compile(r'(?i)aevt(?:rrst|rest|rsdn|rlgo|logo|shut)|kAE(?:Restart|ShutDown|'
                          r'ReallyLogOut|LogOut|ShowRestartDialog|ShowShutdownDialog)\b')
 POWER_JXA = re.compile(r'''(?i)Application\s*\(\s*['"](?:system events|finder|loginwindow)'''
                        r'''['"]\s*\)''')
@@ -383,7 +383,8 @@ class Checker:
                 for redir in stage.redirs:
                     self.redirect(redir, box, lock)
                 if isinstance(stage, self.sg.Group):
-                    self.seq(stage.body, box, lock)
+                    # A subshell's cd does not change the parent's directory.
+                    self.seq(stage.body, [box[0]] if stage.subshell else box, lock)
                 else:
                     self.command(stage, box, lock, piped=index > 0)
 
@@ -395,8 +396,8 @@ class Checker:
         if redir.target is None:
             return
         self.subs(redir.target, box, lock)
-        if redir.op in ('<', '<>') and redir.fd in (None, 0):
-            self.keychain_path(redir.target.text, box[0], 'a redirect reads')
+        if redir.op not in ('<<', '<<-', '<<<', '<&', '>&'):
+            self.keychain_path(redir.target.text, box[0], 'a redirect opens')
 
     def nested(self, text, box, lock):
         """Shell text run by a nested shell: sh -c, eval, an osascript shell script."""
@@ -616,6 +617,17 @@ class Checker:
                 continue
             if a.startswith(('--regexp=', '--file=')):
                 pattern_given = True
+            elif a.startswith('-') and not a.startswith('--') and len(a) > 2:
+                # A short-option cluster: the first value-taking letter ends it.
+                for at, c in enumerate(a[1:], 1):
+                    if c in 'ef':
+                        pattern_given = True
+                    if c in 'ef' or '-' + c in values:
+                        if at == len(a) - 1:
+                            i += 1
+                        break
+                i += 1
+                continue
             elif a.startswith('-') and a != '-':
                 i += 2 if a in values else 1
                 continue
@@ -923,8 +935,11 @@ def read_state(path):
         return {'blocks': [], 'acks': []}
     if not isinstance(state, dict):
         return {'blocks': [], 'acks': []}
-    return {key: [e for e in state.get(key, []) if isinstance(e, dict)]
-            for key in ('blocks', 'acks')}
+    def entry(e):
+        return isinstance(e, dict) and isinstance(e.get('time'), (int, float)) and \
+            not isinstance(e.get('time'), bool)
+    return {key: [e for e in state.get(key, []) if entry(e)] if isinstance(
+        state.get(key), list) else [] for key in ('blocks', 'acks')}
 
 
 def write_state(path, state, now):
@@ -953,12 +968,12 @@ def stamp(now):
     return time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(now))
 
 
-def fingerprint(tool, data, command):
+def fingerprint(tool, data, command, cwd=None):
     if command is not None:
-        key = 'shell\0' + ' '.join(command.split())
+        key = 'shell\0%s\0%s' % (cwd or '', command.strip())
     else:
         key = tool + '\0' + json.dumps(data, sort_keys=True, separators=(',', ':'), default=str)
-    return hashlib.sha256(key.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
+    return hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()[:12]
 
 
 def summary(tool, data, command):
@@ -1033,6 +1048,7 @@ def record_ack(argv, policy_path, launcher):
         if block is None:
             return 1, ('secret-guard: no recent %s block has fingerprint %s; run the command '
                        'first and copy the line from its block message' % (rule, print_))
+        state['blocks'].remove(block)
         state['acks'].append({'rule': rule, 'fingerprint': print_, 'words': words,
                               'command': block.get('command', ''), 'time': now})
         write_state(blocks, state, now)
@@ -1092,7 +1108,7 @@ def check(event, tool, data, command, tree, policy, policy_path, sg, launcher):
     if not checker.found:
         return None
 
-    print_ = fingerprint(tool, data, command)
+    print_ = fingerprint(tool, data, command, cwd)
     rules = []
     for rule, _reason in checker.found:
         if rule not in rules:
