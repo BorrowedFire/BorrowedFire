@@ -186,10 +186,15 @@ ALLOW = [
 ]
 
 
+# The host rules (tests/test-host-guard.py) stay off here: no policy file at this path.
+NO_HOST_POLICY = dict(os.environ, BORROWEDFIRE_HOST_POLICY=str(Path(tempfile.gettempdir()) /
+                                                                'no-such-host-policy.json'))
+
+
 def pre(event):
     # A hang is a failure: the hook must answer well inside its 15-second timeout.
     proc = subprocess.run([str(LAUNCHER), 'pre'], input=json.dumps(event), capture_output=True,
-                          text=True, timeout=12)
+                          text=True, timeout=12, env=NO_HOST_POLICY)
     return proc.returncode, proc.stderr
 
 

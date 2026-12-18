@@ -1138,6 +1138,112 @@ class SyncTests(unittest.TestCase):
             with self.assertRaisesRegex(sync.Blocked, 'rules differ'):
                 sync.verify_guard(repo, harnesses, home)
 
+    def host_guard_fixture(self):
+        repo = Path(__file__).resolve().parents[1]
+        home = self.root / 'host-home'
+        state = self.root / 'host-state'
+        state.mkdir()
+        codex = home / '.codex'
+        (self.brain / 'config/host-guard').mkdir(parents=True)
+        policy = (repo / 'tests/fixtures/host-policy.json').read_bytes()
+        (self.brain / 'config/host-guard/policy.json').write_bytes(policy)
+        (self.brain / 'config/host-guard/codex.rules').write_text(
+            'prefix_rule(pattern=["shutdown"], decision="forbidden")\n')
+        self.git(self.brain, 'add', 'config/host-guard')
+        self.git(self.brain, 'commit', '-m', 'host policy')
+        config = {'source': str(repo), 'brain': str(self.brain),
+                  'harnesses': [{'skills': str(codex / 'skills'), 'context': str(codex / 'AGENTS.md')}],
+                  'host_guard': {'policy': 'config/host-guard/policy.json',
+                                 'codex_rules': 'config/host-guard/codex.rules'}}
+        environment = patch.dict(os.environ, {'CODEX_HOME': str(codex)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        installed = home / '.local/share/borrowedfire/guard/host-policy.json'
+        rules = codex / 'rules/borrowedfire-host.rules'
+        return config, home, state, policy, installed, rules
+
+    def host_sync(self, config, home, state):
+        return sync.sync_host_guard(config, self.brain, self.git(self.brain, 'rev-parse', 'HEAD'), state, home)
+
+    def test_host_guard_installs_committed_bytes_and_blocks_local_edits(self):
+        config, home, state, policy, installed, rules = self.host_guard_fixture()
+        guard_file = installed.parent / 'secret_guard.py'
+        guard_file.parent.mkdir(parents=True)
+        guard_file.write_text('# installed guard\n')
+        for _ in range(2):
+            result = self.host_sync(config, home, state)
+            self.assertEqual(result['status'], 'current')
+            self.assertEqual(installed.read_bytes(), policy)
+            self.assertEqual(rules.read_bytes(), (self.brain / 'config/host-guard/codex.rules').read_bytes())
+        installed.write_text('{"edited": true}')
+        with self.assertRaisesRegex(sync.Blocked, 'local changes.*host-policy.json'):
+            self.host_sync(config, home, state)
+        self.assertEqual(installed.read_text(), '{"edited": true}')
+        installed.write_bytes(policy)
+        (self.brain / 'config/host-guard/policy.json').write_text('{}')
+        with self.assertRaisesRegex(sync.Blocked, 'differs from the synchronized commit'):
+            self.host_sync(config, home, state)
+        self.assertEqual(installed.read_bytes(), policy)
+        # Valid JSON the engine rejects is never installed; the prior policy stays.
+        rejected = json.loads(policy)
+        rejected['version'] = 99
+        (self.brain / 'config/host-guard/policy.json').write_text(json.dumps(rejected))
+        self.git(self.brain, 'commit', '-am', 'bad policy')
+        with self.assertRaisesRegex(sync.Blocked, 'rejected by the reviewed engine.*installed policy kept'):
+            self.host_sync(config, home, state)
+        self.assertEqual(installed.read_bytes(), policy)
+        # A corrected policy replaces the one this updater installed.
+        fixed = json.loads(policy)
+        fixed['search']['enabled'] = False
+        (self.brain / 'config/host-guard/policy.json').write_text(json.dumps(fixed))
+        self.git(self.brain, 'commit', '-am', 'search off')
+        self.assertEqual(self.host_sync(config, home, state)['status'], 'current')
+        self.assertFalse(json.loads(installed.read_text())['search']['enabled'])
+        # Removing the updater key removes what it installed and leaves the secret guard.
+        self.assertEqual(self.host_sync(dict(config, host_guard=None), home, state)['removed'], True)
+        self.assertFalse(installed.exists())
+        self.assertFalse(rules.exists())
+        self.assertFalse((state / 'host-guard.json').exists())
+        self.assertEqual(guard_file.read_text(), '# installed guard\n')
+
+    def test_host_guard_refuses_redirected_destinations_and_paths(self):
+        config, home, state, policy, installed, rules = self.host_guard_fixture()
+        installed.parent.mkdir(parents=True)
+        elsewhere = self.root / 'elsewhere.json'
+        installed.symlink_to(elsewhere)
+        with self.assertRaisesRegex(sync.Blocked, 'not a regular file'):
+            self.host_sync(config, home, state)
+        self.assertFalse(elsewhere.exists())
+        installed.unlink()
+        for path in ('/etc/policy.json', 'config/../x.json', 'notes/policy.json', 'config/host-guard/codex.rules'):
+            with self.subTest(path=path), self.assertRaises(sync.Blocked):
+                self.host_sync(dict(config, host_guard={'policy': path}), home, state)
+        self.assertFalse(installed.exists())
+
+    def test_host_guard_status_waits_for_current_source(self):
+        config, home, state, policy, installed, rules = self.host_guard_fixture()
+        config_path = state / 'config.json'
+        config_path.write_text(json.dumps(config))
+        revision = self.git(self.brain, 'rev-parse', 'HEAD')
+        with patch.object(Path, 'home', return_value=home), patch.object(
+                sys, 'argv', ['sync', '--config', str(config_path)]), patch.object(
+                sync, 'sync_brain', return_value={'status': 'current', 'revision': revision}):
+            with patch.object(sync, 'sync_source', return_value={'status': 'blocked', 'reason': 'x'}):
+                self.assertEqual(sync.main(), 1)
+            self.assertIn('Waiting', json.loads((state / 'status.json').read_text())['host_guard']['reason'])
+            self.assertFalse(installed.exists())
+            with patch.object(sync, 'sync_source', return_value={'status': 'current', 'revision': 'r'}), \
+                    patch.object(sync, 'lint_ci', return_value={'status': 'clean'}):
+                self.assertEqual(sync.main(), 0)
+            self.assertEqual(json.loads((state / 'status.json').read_text())['host_guard']['status'], 'current')
+            self.assertEqual(installed.read_bytes(), policy)
+            config_path.write_text(json.dumps(dict(config, host_guard=None)))
+            with patch.object(sync, 'sync_source', return_value={'status': 'current', 'revision': 'r'}), \
+                    patch.object(sync, 'lint_ci', return_value={'status': 'clean'}):
+                self.assertEqual(sync.main(), 0)
+            self.assertFalse(installed.exists())
+            self.assertFalse(rules.exists())
+
     def test_approved_install_then_repeat_checks_actual_files(self):
         # The fixture installer represents the same installer command used on each host.
         (self.seed / 'tools').mkdir()

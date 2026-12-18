@@ -14,14 +14,19 @@ Modes (run through the `secret-guard` launcher, which fails closed when Python i
   register / unregister
             Add or remove this guard's entries in a harness hook file, once, keeping every
             other entry intact. Used by install.sh.
+  ack       Record the owner's approval for one command the host guard blocked (host_guard.py).
 
 The `pre` check parses shell syntax instead of matching text, so a command that only mentions a
 secret command (a commit message, a heredoc, a grep pattern) passes, and quoting or wrappers do
 not hide a real call. It cannot follow indirection it cannot see: scripts, interpreters, aliases,
 and variables that build command names. The `post` redactor and the written rule cover those.
+
+When a host policy file is installed, `pre` also runs the machine rules in host_guard.py after
+the secret rules pass. Without that file the host rules do nothing.
 """
 
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -49,6 +54,10 @@ class Block(Exception):
 
 class ParseError(Exception):
     """The command is not shell syntax this guard can read."""
+
+
+class HostBlocked(Exception):
+    """The host guard refused the call; the argument is its full message."""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1089,8 +1098,8 @@ class Analyzer:
             if 'w' in letters:
                 if self.stdout_route(cmd) == 'file':
                     return False
-                raise Block("'security %s -w' prints the password; use bf-secret with "
-                            "keychain:SERVICE" % sub)
+                raise Block("'security %s -w' prints the password; give the secret to its "
+                            "command with bf-secret and an op:// reference" % sub)
             return False
         if sub == 'dump-keychain' and 'd' in letters:
             raise Block("'security dump-keychain -d' prints every secret in the keychain")
@@ -1123,6 +1132,7 @@ def analyze_script(text, parent, stdin, trace=False):
 
 
 def check_shell(command):
+    """Apply the secret rules; return the command text and its parse (None if unreadable)."""
     if isinstance(command, list):
         import shlex
         command = shlex.join(str(part) for part in command)
@@ -1135,8 +1145,9 @@ def check_shell(command):
     except ParseError as error:
         if GUARDED_WORDS.search(command):
             raise Block('the guard could not read this command (%s); simplify it' % error)
-        return
+        return command, None
     Analyzer().seq(tree, 'terminal')
+    return command, tree
 
 
 def strings_in(value):
@@ -1150,27 +1161,167 @@ def strings_in(value):
             yield from strings_in(item)
 
 
-def check_pre(event):
-    tool = str(event.get('tool_name') or '')
-    data = event.get('tool_input')
-    if not isinstance(data, dict):
-        data = {}
+def check_secrets(tool, data):
+    """The secret rules. Returns (command, tree) for a shell call, else (None, None)."""
     if tool == 'Read' or (not tool and 'file_path' in data):
         if is_secret_path(str(data.get('file_path', ''))):
             raise Block('this file holds credentials')
-        return
+        return None, None
     if tool == 'Grep':
         target = str(data.get('path', '')) + ' ' + str(data.get('glob', ''))
         if data.get('output_mode') == 'content' and any(
                 is_secret_path(part) for part in target.split()):
             raise Block('this search would print lines from a credentials file')
-        return
+        return None, None
     if not tool.startswith('mcp__') and ('command' in data or 'cmd' in data):
-        check_shell(data.get('command', data.get('cmd')))
-        return
+        return check_shell(data.get('command', data.get('cmd')))
     for text in strings_in(data):
         if 'decrypted_secrets' in text:
             raise Block('vault.decrypted_secrets returns plaintext secrets')
+    return None, None
+
+
+def check_pre(event):
+    # Grok sends camelCase keys (and snake_case copies); Claude Code and Codex send snake_case.
+    tool = str(event.get('tool_name') or event.get('toolName') or '')
+    data = event.get('tool_input', event.get('toolInput'))
+    if not isinstance(data, dict):
+        data = {}
+    command, tree = check_secrets(tool, data)
+    check_host(event, tool, data, command, tree)
+
+
+# ---------------------------------------------------------------------------------------------
+# Host rules (host_guard.py), switched on by an installed policy file
+# ---------------------------------------------------------------------------------------------
+
+HOST_POLICY_VARIABLE = 'BORROWEDFIRE_HOST_POLICY'
+HOST_HEADER = 'BLOCKED by the Borrowed Fire host guard'
+# Degraded mode: what stays blocked when the policy or the host module cannot be loaded.
+DEGRADED_PROGRAMS = {
+    'find', 'gfind', 'bfs', 'fd', 'fdfind', 'rg', 'grep', 'egrep', 'fgrep', 'ggrep', 'ag',
+    'mdfind', 'shutdown', 'reboot', 'halt', 'fdesetup', 'softwareupdate', 'osascript',
+    'killall', 'pkill', 'security', 'xcodebuild', 'simctl'}
+DEGRADED_WORDS = re.compile(r'(?<![\w.-])(?:%s|swift|launchctl)(?![\w-])|(?i:keychain)'
+                            % '|'.join(sorted(DEGRADED_PROGRAMS)))
+
+
+def guard_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def launcher_path():
+    return os.path.join(guard_dir(), 'secret-guard')
+
+
+def host_policy_path():
+    return os.environ.get(HOST_POLICY_VARIABLE) or os.path.join(
+        os.path.expanduser('~'), '.local', 'share', 'borrowedfire', 'guard', 'host-policy.json')
+
+
+def load_host_module():
+    path = os.path.join(guard_dir(), 'host_guard.py')
+    spec = importlib.util.spec_from_file_location('borrowedfire_host_guard', path)
+    if spec is None or spec.loader is None:
+        raise ImportError('cannot load ' + path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_host(event, tool, data, command, tree):
+    policy_path = host_policy_path()
+    if not os.path.lexists(policy_path):
+        return                     # no policy installed: no host rules
+    module_path = os.path.join(guard_dir(), 'host_guard.py')
+    try:
+        module = load_host_module()
+    except TimeoutError:
+        raise
+    except Exception as error:
+        return degraded(tool, data, command, tree, module_path, error)
+    try:
+        policy = module.load_policy(policy_path)
+    except TimeoutError:
+        raise
+    except Exception as error:
+        return degraded(tool, data, command, tree, policy_path, error)
+    try:
+        message = module.check(event, tool, data, command, tree, policy, policy_path,
+                               sys.modules[__name__], launcher_path())
+    except TimeoutError:
+        raise
+    except Exception as error:
+        return degraded(tool, data, command, tree, module_path, error)
+    if message:
+        raise HostBlocked(message)
+
+
+def degraded(tool, data, command, tree, broken, error):
+    """The host policy or module is broken: block the guarded program families and keychain
+    paths, allow the rest, so the session update check can still install a fix."""
+    reason = None
+    if command is not None:
+        reason = degraded_shell(tree, command)
+    elif tool.startswith('mcp__') or '__' in tool:
+        if re.search(r'(?i)xcode|simulator', tool):
+            reason = 'the MCP tool %s' % tool
+    elif tool in ('Grep', 'Glob', 'grep'):
+        reason = 'the %s tool' % tool
+    elif any(isinstance(v, str) and 'keychain' in v.lower() for v in data.values()):
+        reason = 'a keychain path'
+    if reason:
+        raise HostBlocked(
+            '%s (degraded mode): %s could not be loaded (%s: %s), so %s is blocked with every '
+            'other search, power, keychain and build command until it is fixed. Run the '
+            'session update check to reinstall the guard and its policy; if that fails, tell '
+            'the owner.' % (HOST_HEADER, broken, type(error).__name__, str(error)[:200], reason))
+
+
+def degraded_shell(tree, command, depth=0):
+    if tree is None:
+        return 'this unreadable command' if DEGRADED_WORDS.search(command) else None
+    for pipeline in tree:
+        for stage in pipeline:
+            for redir in stage.redirs:
+                if redir.target is not None:
+                    for _kind, seq in redir.target.subs:
+                        found = degraded_shell(seq, '', depth)
+                        if found:
+                            return found
+            if isinstance(stage, Group):
+                found = degraded_shell(stage.body, '', depth)
+                if found:
+                    return found
+                continue
+            texts = [w.text for w in stage.words]
+            names = [basename(t) for t in texts]
+            for word in stage.words:
+                for _kind, seq in word.subs:
+                    found = degraded_shell(seq, '', depth)
+                    if found:
+                        return found
+            for index, (word, name) in enumerate(zip(stage.words, names)):
+                if not word.quoted and (name in DEGRADED_PROGRAMS or (
+                        name == 'swift' and texts[index + 1:index + 2] == ['test']) or (
+                        name == 'launchctl' and set(texts[index + 1:]) & {'reboot', 'bootout'})):
+                    return name
+                if 'keychain' in word.text.lower():
+                    return 'a keychain path'
+            if depth < 4 and any(n in SHELLS or n == 'eval' for n in names):
+                scripts = [w.text for w in stage.words if w.quoted]
+                scripts += [r.target.text for r in stage.redirs
+                            if r.op in ('<<', '<<-', '<<<') and r.target is not None]
+                for script in scripts:
+                    try:
+                        found = degraded_shell(parse_shell(script.replace('\0', '')), '',
+                                               depth + 1)
+                    except ParseError:
+                        found = 'this unreadable command' if DEGRADED_WORDS.search(script) \
+                            else None
+                    if found:
+                        return found
+    return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1402,7 +1553,7 @@ def run_wrapper(argv):
 # Hook registration (install.sh)
 # ---------------------------------------------------------------------------------------------
 
-CLAUDE_PRE_MATCHER = 'Bash|Read|Grep|mcp__.*'
+CLAUDE_PRE_MATCHER = 'Bash|Read|Grep|Glob|mcp__.*'
 CODEX_PRE_MATCHER = '^(Bash|mcp__.*)$'
 
 
@@ -1529,6 +1680,9 @@ def main(argv):
             sys.stderr.write('BLOCKED by the Borrowed Fire secret guard: %s. %s\n'
                              % (reason, BLOCK_HELP))
             return 2
+        except HostBlocked as message:
+            sys.stderr.write('%s\n' % message)
+            return 2
         return 0
     if mode == 'post':
         try:
@@ -1544,7 +1698,12 @@ def main(argv):
         return register(argv[1], argv[2], argv[3], remove=mode == 'unregister')
     if mode == 'registered' and len(argv) == 4:
         return registered(argv[1], argv[2], argv[3])
-    sys.stderr.write('usage: secret-guard pre|post|run|register|unregister|registered ...\n')
+    if mode == 'ack':
+        code, message = load_host_module().record_ack(argv[1:], host_policy_path(),
+                                                      launcher_path())
+        (sys.stdout if code == 0 else sys.stderr).write(message + '\n')
+        return code
+    sys.stderr.write('usage: secret-guard pre|post|run|register|unregister|registered|ack ...\n')
     return 64
 
 

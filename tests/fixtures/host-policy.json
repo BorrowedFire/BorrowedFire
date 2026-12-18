@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "canary": "host-guard-canary",
+  "search": {
+    "enabled": true,
+    "blocked_roots": ["/", "/Users", "~", "~/Library", "/Volumes", "/System/Volumes/Data"],
+    "max_depth": 2
+  },
+  "power": {"enabled": true},
+  "keychain": {
+    "enabled": true,
+    "blocked_paths": ["~/Library/Keychains", "/Library/Keychains"],
+    "keychain_references": true
+  },
+  "build": {
+    "enabled": true,
+    "wrapper": "mac-build-lock",
+    "scripts": ["ci-local.sh"],
+    "commands": [["expo", "run:ios"]],
+    "mcp_tools": [
+      "mcp__XcodeBuildMCP__build_sim", "mcp__XcodeBuildMCP__build_run_sim",
+      "mcp__XcodeBuildMCP__test_sim", "mcp__XcodeBuildMCP__boot_sim",
+      "mcp__XcodeBuildMCP__install_app_sim", "mcp__XcodeBuildMCP__launch_app_sim",
+      "mcp__XcodeBuildMCP__screenshot", "mcp__XcodeBuildMCP__record_sim_video",
+      "mcp__xcode__BuildProject", "mcp__xcode__RunAllTests", "mcp__xcode__RunSomeTests",
+      "mcp__xcode__RunProject", "mcp__Claude_Code_iOS_Simulator__build"
+    ],
+    "mcp_actions": [
+      {"tool": "mcp__Claude_Code_iOS_Simulator__control", "field": "action",
+       "values": ["launch", "attach", "screenshot"]}
+    ]
+  },
+  "override": {
+    "window_minutes": 10,
+    "rules": {"search": true, "power": true, "keychain": true, "build": true}
+  }
+}

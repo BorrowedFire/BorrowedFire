@@ -112,7 +112,7 @@ the edited agent and stops installing new releases, as it does for an edited ski
 Tool output is the transcript. Whatever a command prints, the model reads and the session keeps.
 `install.sh` installs [`guard/`](guard/) to keep secret values out of it:
 
-- **A pre-tool hook** in Claude Code (Bash, Read, Grep, MCP tools) and Codex (shell and MCP
+- **A pre-tool hook** in Claude Code (Bash, Read, Grep, Glob, MCP tools) and Codex (shell and MCP
   tools) blocks calls that would print a secret: 1Password item reads, `op read` or keychain
   reads to the terminal, printing credential files, environment dumps, and printing variables
   named like tokens. It parses the shell command, so prose that only mentions a command passes.
@@ -136,6 +136,62 @@ Tool output is the transcript. Whatever a command prints, the model reads and th
 
 The guard cannot see through scripts, interpreters, or names built at run time. The redactor and
 the doctrine rule cover what it cannot parse.
+
+### Host guard
+
+The same hook can enforce one machine's owner rules. [`guard/host_guard.py`](guard/host_guard.py)
+runs after the secret rules pass, and only when a host policy file is installed at
+`~/.local/share/borrowedfire/guard/host-policy.json`. Without that file it does nothing. The
+public repository ships the engine and a [fixture policy](tests/fixtures/host-policy.json); each
+machine's values live in its private brain, and the opt-in updater key installs them:
+
+```json
+"host_guard": {"policy": "config/host-guard/policy.json",
+               "codex_rules": "config/host-guard/codex.rules"}
+```
+
+The updater installs only the committed bytes, checks the policy with the reviewed engine first
+(a rejected policy never replaces the installed one), refuses to overwrite a locally edited copy,
+and removes what it installed when the key is removed. The Codex rules file is installed as
+`~/.codex/rules/borrowedfire-host.rules` when Codex is enrolled.
+
+Four rule families, each switched on in the policy:
+
+- **search**: `find`, `bfs`, `fd`, `rg`, `ag`, recursive `grep` and `mdfind`, and the Grep and
+  Glob tools, are blocked when a root they would walk is one the policy lists (for example `/` or
+  the home folder). Roots are resolved for `~`, `$HOME`, a leading `cd` and the event's working
+  directory. A named path that is not itself a listed root passes, and so does an explicit depth
+  limit within the policy's `max_depth`. `mdfind` needs `-onlyin` with an unblocked folder.
+- **power**: `shutdown`, `reboot`, `halt`, `launchctl reboot`, `launchctl bootout` of a whole
+  session, `fdesetup authrestart`, `softwareupdate` with a restart flag or installing every
+  update, stopping `loginwindow` or `WindowServer`, and AppleScript given with `-e` or a heredoc
+  that tells System Events, Finder or loginwindow to restart, shut down or log out.
+- **keychain**: `security find-generic-password`, `find-internet-password`, `dump-keychain` and
+  `export`, any argument, redirect or tool path inside the policy's keychain folders, and (when
+  the policy says so) a `keychain:` reference to `bf-secret`.
+- **build**: `xcodebuild` (except information flags such as `-version` and `-list`),
+  `simctl boot`, `launch`, `install` and `io` capture, `swift test`, and the scripts, commands
+  and MCP tools the policy lists, unless they run under the policy's lock wrapper
+  (`<wrapper> run <label> [--timeout MIN] -- <command>`). Runners such as `sudo`, `env`, `nice`,
+  `taskpolicy`, `xcrun`, `bf-secret ... --` and `with-*` are looked through. Setting `MBL_ROOT`
+  or `MBL_SKIP_FOREIGN` voids the wrapper.
+
+Like the secret rules, these judge parsed commands, so a commit message, heredoc body, `echo` or
+search pattern that only mentions a command passes. They cannot see inside scripts, interpreters
+or AppleScript files; only scripts the policy names are judged by name. A command whose text
+cannot be parsed is blocked only when it names a guarded program. The policy's canary command is
+always blocked, which proves the hook is live.
+
+Each block message names the rule, gives the safe alternative and prints an override line. The
+override is the owner's: after the owner approves one command, run the printed
+`secret-guard ack <rule> <fingerprint> '<the owner's words>'` as its own command, then rerun the
+same command within the policy's window. The ack covers that one command once, and every ack and
+its use is appended to `host-override.log` beside the policy. The policy can turn the override
+off per rule. A call the secret rules block keeps their message and has no override.
+
+If the installed policy or the host module cannot be loaded, the hook runs in a degraded mode: it
+blocks the guarded program families, the search tools and keychain paths, names the broken file,
+and lets everything else through, so the session update check can still install a fix.
 
 ### Plan assist
 
@@ -177,7 +233,7 @@ live check. The nightly job remains silent on routine success or a no-op. See
 skills/            21 SKILL.md skills (+ agents/openai.yaml metadata, references/)
 agents/            Claude Code agent definitions install.sh copies to ~/.claude/agents
 doctrine/          the managed context block install.sh distributes
-guard/             secret guard hooks and bf-secret, installed to ~/.local/share/borrowedfire/guard
+guard/             secret and host guard hooks and bf-secret, installed to ~/.local/share/borrowedfire/guard
 tools/bf-assist    plan, CI and merge checks for agent hooks (docs/bf-assist.md)
 prometheus-template/  starting tree for your private brain repo
 install.sh         manifest-owned cross-harness installer

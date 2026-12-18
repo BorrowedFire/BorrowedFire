@@ -648,7 +648,9 @@ uninstall_agents() { # uninstall_agents <agents-dir>
 # name is left alone.
 GUARD_DIR="$HOME/.local/share/borrowedfire/guard"
 GUARD_LAUNCHER="$GUARD_DIR/secret-guard"
-GUARD_FILES="secret-guard secret_guard.py"
+# Files are copied one at a time in this order, so the module secret_guard.py loads is in place
+# before the new secret_guard.py is.
+GUARD_FILES="secret-guard host_guard.py secret_guard.py"
 BF_SECRET="$HOME/.local/bin/bf-secret"
 CODEX_RULES="$CODEX_ROOT/rules/borrowedfire-secrets.rules"
 
