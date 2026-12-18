@@ -247,15 +247,36 @@ _GREP_VALUES = {'-A', '-B', '-C', '-m', '-d', '-D', '--max-count', '--after-cont
                 '--include', '--exclude', '--exclude-dir', '--exclude-from'}
 
 
-def grep_cluster_recursive(arg):
-    """True for a grep short-option cluster that turns on recursion: -r, -rn, -rA3, -nri."""
-    if not re.fullmatch(r'-[a-zA-Z][a-zA-Z0-9]*', arg):
-        return False
-    for c in arg[1:]:
-        if c in 'rR':
-            return True
-        if '-' + c in _GREP_VALUES or c in 'ef':
+def grep_recursive(rest):
+    """True when grep's options turn on recursion: -r, -R, -3r, -nri, -d recurse, -drecurse,
+    -nd recurse, --directories=recurse. A value-taking letter ends its cluster and takes the
+    rest of the cluster, or the next word, as its value."""
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == '--':
             return False
+        if a in ('-r', '-R', '--recursive', '--dereference-recursive', '--directories=recurse'):
+            return True
+        if a.startswith('--'):
+            if a in _GREP_VALUES:
+                if a == '--directories' and rest[i + 1:i + 2] == ['recurse']:
+                    return True
+                i += 2
+                continue
+        elif a.startswith('-') and len(a) > 1:
+            for at, c in enumerate(a[1:], 1):
+                if c in 'rR':
+                    return True
+                if '-' + c in _GREP_VALUES or c in 'ef':
+                    attached = a[at + 1:]
+                    value = attached or (rest[i + 1] if i + 1 < len(rest) else '')
+                    if c == 'd' and value == 'recurse':
+                        return True
+                    if not attached:
+                        i += 1
+                    break
+        i += 1
     return False
 SEARCH_VALUES = {
     'grep': _GREP_VALUES, 'egrep': _GREP_VALUES, 'fgrep': _GREP_VALUES, 'ggrep': _GREP_VALUES,
@@ -354,8 +375,22 @@ def depth_limit(values):
 RUNNER_CHDIR = {'env': ('-C', '--chdir'), 'sudo': ('-D', '--chdir')}
 
 
+CLUSTER_RUNNERS = ('env', 'sudo')
+
+
+def cluster_value(arg, values):
+    """For a short-option cluster such as -nD or -nDdir: (letter, attached value) for its first
+    value-taking letter, else None. The attached value is '' when the next word is the value."""
+    if not re.fullmatch(r'-[A-Za-z][^=]*', arg):
+        return None
+    for at, c in enumerate(arg[1:], 1):
+        if '-' + c in values:
+            return '-' + c, arg[at + 1:]
+    return None
+
+
 def runner_directory(prog, options):
-    """The directory a runner moves its child to (env -C DIR, sudo -D DIR), else None."""
+    """The directory a runner moves its child to (env -C DIR, sudo -nD DIR), else None."""
     if prog not in RUNNER_CHDIR:
         return None
     short, long_ = RUNNER_CHDIR[prog]
@@ -365,8 +400,10 @@ def runner_directory(prog, options):
             found = options[i + 1]
         elif a.startswith(long_ + '='):
             found = a.split('=', 1)[1]
-        elif a.startswith(short) and len(a) > 2 and not a.startswith('--'):
-            found = a[2:]
+        elif not a.startswith('--'):
+            cluster = cluster_value(a, WRAPPER_VALUES[prog])
+            if cluster and cluster[0] == short:
+                found = cluster[1] or (options[i + 1] if i + 1 < len(options) else None)
     return found
 
 
@@ -409,11 +446,15 @@ class Checker:
     # -- shell structure ------------------------------------------------------------------
 
     def seq(self, seq, box, lock):
-        for pipeline in seq:
-            own_shell = len(pipeline) == 1 and not isinstance(pipeline, self.sg.Background)
+        for at, pipeline in enumerate(seq):
+            background = isinstance(pipeline, self.sg.Background)
+            own_shell = len(pipeline) == 1 and not background
             outer = box
+            before = outer[0]
             for index, stage in enumerate(pipeline):
-                box = outer if own_shell else [outer[0]]
+                # zsh runs a pipeline's last stage in the current shell; bash does not.
+                last_shared = not background and index == len(pipeline) - 1
+                box = outer if own_shell or last_shared else [outer[0]]
                 for redir in stage.redirs:
                     self.redirect(redir, box, lock)
                 if isinstance(stage, self.sg.Group):
@@ -422,6 +463,8 @@ class Checker:
                 else:
                     self.command(stage, box, lock, piped=index > 0)
             box = outer
+            if not own_shell and not background and box[0] != before:
+                self.seq(seq[at + 1:], [before], lock)    # the bash reading
 
     def subs(self, word, box, lock):
         for _kind, seq in word.subs:
@@ -456,6 +499,8 @@ class Checker:
             k += 1
         words = words[k:]
         while words and words[0].text in self.sg.RESERVED and not words[0].quoted:
+            if words[0].text == 'coproc':
+                box = [box[0]]       # a background subshell: its cd does not persist
             words = words[1:]
         if words:
             self.program([w.text for w in words], cmd, box, lock, piped)
@@ -463,11 +508,12 @@ class Checker:
     def unwrap(self, prog, args):
         """The command a runner starts, or None when it starts nothing."""
         values = WRAPPER_VALUES[prog]
-        if any(a in LOOKUPS.get(prog, ()) for a in args[1:]):
-            return None
+        lookups = LOOKUPS.get(prog, ())
         i = 1
         while i < len(args):
             a = args[i]
+            if a in lookups:
+                return None      # only the runner's own options: command rg -v runs rg
             if a == '--':
                 i += 1
                 break
@@ -477,7 +523,9 @@ class Checker:
                 i += 1
                 continue
             if a.startswith('-') and a != '-':
-                i += 2 if a in values else 1
+                cluster = cluster_value(a, values) if prog in CLUSTER_RUNNERS and \
+                    not a.startswith('--') and a not in values else None
+                i += 2 if a in values or (cluster and not cluster[1]) else 1
                 continue
             break
         if prog in ('timeout', 'gtimeout'):
@@ -621,11 +669,7 @@ class Checker:
                 self.check_root(prog, place, cwd, None)
             return
         else:
-            recursive = prog in ('rg', 'ag') or any(
-                a in ('-r', '-R', '--recursive', '--dereference-recursive',
-                      '--directories=recurse') or
-                grep_cluster_recursive(a) for a in rest) or \
-                'recurse' in option_value(rest, ['-d', '--directories'])
+            recursive = prog in ('rg', 'ag') or grep_recursive(rest)
             if not recursive:
                 return
             roots = self.searcher_files(prog, rest)
@@ -688,7 +732,7 @@ class Checker:
             roots.append(rest[i])
             i += 1
         expression = rest[i:]
-        j = 0
+        own, j = [], 0                   # find's own tests, without the -exec command words
         while j < len(expression):       # -exec and -ok run a command for each match
             if expression[j] in ('-exec', '-execdir', '-ok', '-okdir'):
                 end = j + 1
@@ -697,8 +741,10 @@ class Checker:
                 if expression[j + 1:end]:
                     self.program(expression[j + 1:end], cmd, box, lock, False)
                 j = end
+            else:
+                own.append(expression[j])
             j += 1
-        return roots, depth_limit(option_value(expression, ['-maxdepth']))
+        return roots, depth_limit(option_value(own, ['-maxdepth']))
 
     def fd_roots(self, rest, cmd, box, lock):
         cwd = box[0]

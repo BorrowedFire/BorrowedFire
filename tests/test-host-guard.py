@@ -267,9 +267,27 @@ MUST_PASS = [
     ('U2', bash('grep -r --color foo ~/Developer/example/app', cwd=HOME)),
     ('U2', bash('sleep 1 & git status')),
     ('U2', tool('mcp__xcode__XcodeRead', filePath=REPO + '/README.md')),
+    # Owner extension (batch 4): the same parsing must still allow these.
+    ('U2', bash('find / -maxdepth 1 -exec echo {} \\;')),
+    ('U2', bash('command -v rg')),
+    ('U2', bash('command rg -v foo src')),
+    ('U2', bash('grep -d skip foo README.md')),
+    ('U2', bash('grep -3n foo README.md')),
+    ('U2', bash('sudo -nD src rg foo')),
+    ('U2', bash('true | cd src; git status')),
 ]
 
 EXTRA_BLOCK = [
+    # Owner extension (batch 4).
+    ('U2', 'search', bash('true | cd ~; find . -name x')),
+    ('U2', 'search', bash('true | cd src; find . -name x', cwd='/')),
+    ('U2', 'search', bash('grep -drecurse foo /')),
+    ('U2', 'search', bash('command rg -v foo /')),
+    ('U2', 'search', bash('find / -exec echo -maxdepth 1 \\;')),
+    ('U2', 'search', bash('grep -3r foo /')),
+    ('U2', 'search', bash('grep -nd recurse foo /')),
+    ('U2', 'search', bash('sudo -nD / find . -name x')),
+    ('U2', 'search', bash('coproc cd src; find . -name x', cwd='/')),
     # Review batch 2: the tracked directory and depth limits.
     ('U2', 'search', bash('grep -rA3 foo /')),
     ('U2', 'search', bash('grep -rm1 foo', cwd=HOME)),
