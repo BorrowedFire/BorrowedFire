@@ -281,9 +281,21 @@ MUST_PASS = [
     ('U2', bash('time git status')),
     ('U2', bash('grep --regexp foo README.md')),
     ('U2', bash('true | cd src; cd ' + REPO + '; find . -name x')),
+    # Third owner extension (batch 6).
+    ('U2', bash('time -p FOO=1 git status')),
+    ('U2', bash('time -p { git status; }')),
+    ('U2', bash('FOO=1 time -p git status')),
 ]
 
 EXTRA_BLOCK = [
+    # Third owner extension (batch 6).
+    ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
+    ('U3', 'power', bash('time -p ! reboot')),
+    ('U3', 'power', bash('time -p if reboot; then :; fi')),
+    ('U3', 'power', bash('time -p FOO=1 reboot')),
+    ('U3', 'power', bash('time -p { reboot; }')),
+    ('U4', 'build', bash('time -p ! xcodebuild test')),
+    ('U2', 'search', bash('time -p FOO=1 find / -name x')),
     # Second owner extension (batch 5): fail closed where the directory is unknown.
     ('U2', 'search', bash('{ true | cd src; }; find . -name x', cwd='/')),
     ('U2', 'search', bash("eval 'true | cd src'; find . -name x", cwd='/')),

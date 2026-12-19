@@ -391,7 +391,7 @@ CLUSTER_RUNNERS = ('env', 'sudo')
 def cluster_value(arg, values):
     """For a short-option cluster such as -nD or -nDdir: (letter, attached value) for its first
     value-taking letter, else None. The attached value is '' when the next word is the value."""
-    if not re.fullmatch(r'-[A-Za-z].*', arg):
+    if not re.fullmatch(r'-[A-Za-z].*', arg, re.S):
         return None
     for at, c in enumerate(arg[1:], 1):
         if '-' + c in values:
@@ -502,16 +502,26 @@ class Checker:
         words = list(cmd.words)
         for word in words:
             self.subs(word, box, lock)
-        k = 0
-        while k < len(words) and ASSIGNMENT.match(words[k].text):
-            if words[k].text.split('=', 1)[0].rstrip('+') in LOCK_TEST_VARIABLES:
-                self.lock_void = True
-            k += 1
-        words = words[k:]
-        while words and words[0].text in self.sg.RESERVED and not words[0].quoted:
-            if words[0].text == 'time' and len(words) > 1 and words[1].text.startswith('-'):
-                break                # time -p CMD: the time runner skips its options
-            if words[0].text == 'coproc':
+        # Assignments, reserved words and the time keyword's -p, in any order before the
+        # command: time -p ! FOO=1 { reboot; } still runs reboot.
+        while words:
+            first = words[0]
+            if ASSIGNMENT.match(first.text):
+                if first.text.split('=', 1)[0].rstrip('+') in LOCK_TEST_VARIABLES:
+                    self.lock_void = True
+                words = words[1:]
+                continue
+            if first.quoted or (first.text not in self.sg.RESERVED and first.text != '{'):
+                break
+            if first.text == 'time':
+                j = 1
+                while j < len(words) and words[j].text in ('-p', '--') and not words[j].quoted:
+                    j += 1
+                if j < len(words) and words[j].text.startswith('-') and words[j].text != '-':
+                    break            # other options: the time runner skips them
+                words = words[j:]
+                continue
+            if first.text == 'coproc':
                 box = [box[0]]       # a background subshell: its cd does not persist
             words = words[1:]
         if words:

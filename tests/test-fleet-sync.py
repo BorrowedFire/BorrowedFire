@@ -765,6 +765,8 @@ class SyncTests(unittest.TestCase):
             config['private_context_targets'] = [str(home / '.codex/AGENTS.md')]
             config['private_instructions'] = {'codex/commands/check.md': '0' * 64}
             config['ci_lint_root'] = str(home / 'Developer')
+            config['host_guard'] = {'policy': 'config/host-guard/policy.json',
+                                    'codex_rules': 'config/host-guard/codex.rules'}
             path.write_text(json.dumps(config))
             self.command(*args, '--interval', '600')
             self.assertEqual(json.loads(path.read_text()), config)
