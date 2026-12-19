@@ -55,7 +55,8 @@ def main():
                 raise ValueError('config must be an object')
         except (OSError, ValueError) as exc:
             parser.error('existing updater config is unreadable: ' + str(exc))
-        for key in ('private_context', 'private_context_targets', 'private_instructions', 'git_identity_policy', 'ci_lint_root'):
+        for key in ('private_context', 'private_context_targets', 'private_instructions', 'git_identity_policy', 'ci_lint_root',
+                    'host_guard'):
             if key in previous:
                 config[key] = previous[key]
     config_path.write_text(json.dumps(config, indent=2) + '\n')

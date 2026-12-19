@@ -941,6 +941,8 @@ JSON
 guard_install >/dev/null
 check "guard: launcher installed and executable" test -x "$GUARD"
 check "guard: module matches source"     cmp -s "$SRC/guard/secret_guard.py" "$GUARD_HOME/.local/share/borrowedfire/guard/secret_guard.py"
+check "guard: host module matches source" cmp -s "$SRC/guard/host_guard.py" "$GUARD_HOME/.local/share/borrowedfire/guard/host_guard.py"
+check "guard: no host policy without the updater" test ! -e "$GUARD_HOME/.local/share/borrowedfire/guard/host-policy.json"
 check "guard: bf-secret links to launcher" test "$(readlink "$GUARD_HOME/.local/bin/bf-secret")" = "$GUARD"
 check "guard: Claude pre hook once"      test "$(guard_count "$GUARD_HOME/.claude/settings.json" PreToolUse)" -eq 1
 check "guard: Claude post hook once"     test "$(guard_count "$GUARD_HOME/.claude/settings.json" PostToolUse)" -eq 1
@@ -966,6 +968,21 @@ if guard_install >/dev/null; then fail "guard: malformed Codex hooks fail the in
 check "guard: malformed Codex hooks left as is" grep -qx '{"hooks": \[' "$GUARD_HOME/.codex/hooks.json"
 rm "$GUARD_HOME/.codex/hooks.json"
 guard_install >/dev/null
+# Upgrade from the release before the host rules: its Claude matcher had no Glob.
+python3 - "$GUARD_HOME/.claude/settings.json" "$GUARD" <<'PY2'
+import json, sys
+path, launcher = sys.argv[1], sys.argv[2]
+data = json.load(open(path))
+for group in data['hooks']['PreToolUse']:
+    if any(launcher in h.get('command', '') for h in group['hooks']):
+        group['matcher'] = 'Bash|Read|Grep|mcp__.*'
+json.dump(data, open(path, 'w'), indent=2)
+PY2
+if "$GUARD" registered claude "$GUARD_HOME/.claude/settings.json" "$GUARD"; then fail "guard: old matcher is not current"; else ok "guard: old matcher is not current"; fi
+guard_install >/dev/null
+check "guard: upgrade rewrites the matcher once" test "$(guard_count "$GUARD_HOME/.claude/settings.json" PreToolUse)" -eq 1
+check "guard: upgraded matcher covers Glob" grep -q '"matcher": "Bash|Read|Grep|Glob|mcp__.\*"' "$GUARD_HOME/.claude/settings.json"
+check "guard: upgrade keeps project hook" grep -q 'require-tests-for-pr.sh' "$GUARD_HOME/.claude/settings.json"
 guard_install --uninstall >/dev/null
 check "guard: uninstall removes Claude hooks" test "$(guard_count "$GUARD_HOME/.claude/settings.json" PreToolUse)" -eq 0
 check "guard: uninstall keeps project hook" grep -q 'require-tests-for-pr.sh' "$GUARD_HOME/.claude/settings.json"
