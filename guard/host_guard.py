@@ -161,9 +161,16 @@ def load_policy(path):
 GLOB = re.compile(r'[*?[]')
 
 
+# The working directory after a cd the guard cannot place for certain: a cd in a pipeline's
+# last stage persists under zsh and not under bash. Relative paths resolved against it stay
+# unknown, and the search and keychain rules then block rather than guess.
+UNKNOWN_CWD = '\0unknown working directory'
+
+
 def normalize(path, home, cwd):
     """Resolve ~, $HOME and a relative path against cwd, then normalize lexically (no
-    filesystem access). Returns None when the path cannot be resolved."""
+    filesystem access). Returns None when the path cannot be resolved, and UNKNOWN_CWD for
+    a relative path when the working directory is unknown."""
     if not isinstance(path, str) or not path or '\0' in path:
         return None
     if path == '~' or path.startswith('~/'):
@@ -175,6 +182,8 @@ def normalize(path, home, cwd):
     if not path.startswith('/'):
         if not cwd:
             return None
+        if cwd == UNKNOWN_CWD:
+            return UNKNOWN_CWD
         path = cwd + '/' + path
     path = posixpath.normpath(re.sub('/+', '/', path))
     return '/' + path.lstrip('/')
@@ -242,7 +251,8 @@ LOOKUPS = {
 SEARCHERS = {'grep', 'egrep', 'fgrep', 'ggrep', 'rg', 'ag'}
 SEARCH_PROGRAMS = {'find', 'gfind', 'bfs', 'fd', 'fdfind', 'mdfind'} | SEARCHERS
 # --color, --colour and --context take an optional value only with '=', never the next word.
-_GREP_VALUES = {'-A', '-B', '-C', '-m', '-d', '-D', '--max-count', '--after-context',
+_GREP_VALUES = {'-A', '-B', '-C', '-m', '-d', '-D', '-e', '-f', '--regexp', '--file',
+                '--max-count', '--after-context',
                 '--before-context', '--binary-files', '--devices', '--directories', '--label',
                 '--include', '--exclude', '--exclude-dir', '--exclude-from'}
 
@@ -381,7 +391,7 @@ CLUSTER_RUNNERS = ('env', 'sudo')
 def cluster_value(arg, values):
     """For a short-option cluster such as -nD or -nDdir: (letter, attached value) for its first
     value-taking letter, else None. The attached value is '' when the next word is the value."""
-    if not re.fullmatch(r'-[A-Za-z][^=]*', arg):
+    if not re.fullmatch(r'-[A-Za-z].*', arg):
         return None
     for at, c in enumerate(arg[1:], 1):
         if '-' + c in values:
@@ -446,7 +456,7 @@ class Checker:
     # -- shell structure ------------------------------------------------------------------
 
     def seq(self, seq, box, lock):
-        for at, pipeline in enumerate(seq):
+        for pipeline in seq:
             background = isinstance(pipeline, self.sg.Background)
             own_shell = len(pipeline) == 1 and not background
             outer = box
@@ -464,7 +474,7 @@ class Checker:
                     self.command(stage, box, lock, piped=index > 0)
             box = outer
             if not own_shell and not background and box[0] != before:
-                self.seq(seq[at + 1:], [before], lock)    # the bash reading
+                box[0] = UNKNOWN_CWD     # zsh keeps the last stage's cd, bash does not
 
     def subs(self, word, box, lock):
         for _kind, seq in word.subs:
@@ -499,6 +509,8 @@ class Checker:
             k += 1
         words = words[k:]
         while words and words[0].text in self.sg.RESERVED and not words[0].quoted:
+            if words[0].text == 'time' and len(words) > 1 and words[1].text.startswith('-'):
+                break                # time -p CMD: the time runner skips its options
             if words[0].text == 'coproc':
                 box = [box[0]]       # a background subshell: its cd does not persist
             words = words[1:]
@@ -735,8 +747,11 @@ class Checker:
         own, j = [], 0                   # find's own tests, without the -exec command words
         while j < len(expression):       # -exec and -ok run a command for each match
             if expression[j] in ('-exec', '-execdir', '-ok', '-okdir'):
+                plus_ends = expression[j] in ('-exec', '-execdir')
                 end = j + 1
-                while end < len(expression) and expression[end] not in (';', '+'):
+                while end < len(expression) and not (
+                        expression[end] == ';' or
+                        (plus_ends and expression[end] == '+' and expression[end - 1] == '{}')):
                     end += 1
                 if expression[j + 1:end]:
                     self.program(expression[j + 1:end], cmd, box, lock, False)
@@ -769,6 +784,10 @@ class Checker:
         if depth is not None and depth <= self.max_depth:
             return
         resolved = self.norm(fixed_prefix(root), cwd)
+        if resolved == UNKNOWN_CWD:
+            self.hit('search', '%s would walk %s from a working directory the host guard '
+                     'cannot tell (a cd in a pipeline)' % (prog, root))
+            return
         if resolved and resolved.lower() in self.roots:
             self.hit('search', '%s would walk %s, a root the host policy blocks' % (
                 prog, resolved))
@@ -868,7 +887,11 @@ class Checker:
             return False
         if GLOB.search(path):
             resolved = self.norm(path, cwd)
-            if not resolved:
+            if resolved == UNKNOWN_CWD and 'keychain' in path.lower():
+                self.hit('keychain', '%s would read %s from a working directory the host '
+                         'guard cannot tell' % (what, path))
+                return True
+            if not resolved or resolved == UNKNOWN_CWD:
                 return False
             parts = resolved.lower().split('/')
             for folder in self.keychains:
@@ -879,6 +902,12 @@ class Checker:
                     return True
             return False
         resolved = self.norm(path, cwd)
+        if resolved == UNKNOWN_CWD:
+            if 'keychain' in path.lower():
+                self.hit('keychain', '%s would read %s from a working directory the host '
+                         'guard cannot tell' % (what, path))
+                return True
+            return False
         if not resolved:
             return False
         for folder in self.keychains:
@@ -1217,7 +1246,7 @@ def check(event, tool, data, command, tree, policy, policy_path, sg, launcher):
     what = summary(tool, data, command)
     for each in rules:
         remember_block(policy_path, each, print_, what, now)
-    acks = '; then '.join("%s ack %s %s '<the owner's words>'" % (shlex.quote(launcher), r,
+    acks = ' && '.join("%s ack %s %s '<the owner's words>'" % (shlex.quote(launcher), r,
                                                                    print_) for r in rules)
     return ('%s %s To record that approval, run this as its own command, with the owner\'s '
             'words, then rerun the same command within %d minutes: %s' % (

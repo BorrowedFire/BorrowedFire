@@ -275,9 +275,26 @@ MUST_PASS = [
     ('U2', bash('grep -3n foo README.md')),
     ('U2', bash('sudo -nD src rg foo')),
     ('U2', bash('true | cd src; git status')),
+    # Second owner extension (batch 5).
+    ('U2', bash('find / -maxdepth 1 -exec echo {} +')),
+    ('U2', bash('time -p git status')),
+    ('U2', bash('time git status')),
+    ('U2', bash('grep --regexp foo README.md')),
+    ('U2', bash('true | cd src; cd ' + REPO + '; find . -name x')),
 ]
 
 EXTRA_BLOCK = [
+    # Second owner extension (batch 5): fail closed where the directory is unknown.
+    ('U2', 'search', bash('{ true | cd src; }; find . -name x', cwd='/')),
+    ('U2', 'search', bash("eval 'true | cd src'; find . -name x", cwd='/')),
+    ('U3', 'keychain', bash('true | cd ~/Library; cat Keychains/login.keychain-db')),
+    ('U2', 'search', bash('grep --regexp -- -r /')),
+    ('U2', 'search', bash('env -C/tmp/a=b/../.. find . -name x')),
+    ('U2', 'search', bash('find / -exec echo + -maxdepth 1 \\;')),
+    ('U2', 'search', bash('find / -ok echo {} + -maxdepth 1 \\;')),
+    ('U3', 'power', bash('time -p reboot')),
+    ('U4', 'build', bash('time -p xcodebuild test')),
+    ('U2', 'search', bash('time -p rg foo /')),
     # Owner extension (batch 4).
     ('U2', 'search', bash('true | cd ~; find . -name x')),
     ('U2', 'search', bash('true | cd src; find . -name x', cwd='/')),
@@ -514,6 +531,10 @@ class Override(Guard):
         self.assertEqual(code, 2)
         prints = re.findall(r" ack (\w+) ([0-9a-f]{12}) '", err)
         self.assertEqual([r for r, _ in prints], ['search', 'power'])
+        # The printed hint is one valid shell command once the owner's words are filled in.
+        hint = err[err.index('minutes: ') + len('minutes: '):].strip().replace(
+            "'<the owner's words>'", "'ok'")
+        self.assertEqual(subprocess.run(['bash', '-n', '-c', hint]).returncode, 0, hint)
         self.assertEqual(self.ack(*prints[0], 'ok')[0], 0)
         self.assertEqual(self.pre(event)[0], 2)
         self.assertEqual(self.ack(*prints[1], 'ok')[0], 0)
