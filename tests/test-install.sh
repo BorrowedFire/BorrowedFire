@@ -981,7 +981,7 @@ PY2
 if "$GUARD" registered claude "$GUARD_HOME/.claude/settings.json" "$GUARD"; then fail "guard: old matcher is not current"; else ok "guard: old matcher is not current"; fi
 guard_install >/dev/null
 check "guard: upgrade rewrites the matcher once" test "$(guard_count "$GUARD_HOME/.claude/settings.json" PreToolUse)" -eq 1
-check "guard: upgraded matcher covers Glob" grep -q '"matcher": "Bash|Read|Grep|Glob|mcp__.\*"' "$GUARD_HOME/.claude/settings.json"
+check "guard: upgraded matcher covers Glob and Monitor" grep -q '"matcher": "Bash|Read|Grep|Glob|Monitor|mcp__.\*"' "$GUARD_HOME/.claude/settings.json"
 check "guard: upgrade keeps project hook" grep -q 'require-tests-for-pr.sh' "$GUARD_HOME/.claude/settings.json"
 guard_install --uninstall >/dev/null
 check "guard: uninstall removes Claude hooks" test "$(guard_count "$GUARD_HOME/.claude/settings.json" PreToolUse)" -eq 0

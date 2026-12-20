@@ -112,8 +112,8 @@ the edited agent and stops installing new releases, as it does for an edited ski
 Tool output is the transcript. Whatever a command prints, the model reads and the session keeps.
 `install.sh` installs [`guard/`](guard/) to keep secret values out of it:
 
-- **A pre-tool hook** in Claude Code (Bash, Read, Grep, Glob, MCP tools) and Codex (shell and MCP
-  tools) blocks calls that would print a secret: 1Password item reads, `op read` or keychain
+- **A pre-tool hook** in Claude Code (Bash, Read, Grep, Glob, Monitor, MCP tools) and Codex (shell
+  and MCP tools) blocks calls that would print a secret: 1Password item reads, `op read` or keychain
   reads to the terminal, printing credential files, environment dumps, and printing variables
   named like tokens. It parses the shell command, so prose that only mentions a command passes.
   It fails closed: if it cannot run, the call is blocked.
@@ -159,7 +159,8 @@ Four rule families, each switched on in the policy:
 
 - **search**: `find`, `bfs`, `fd`, `rg`, `ag`, recursive `grep` and `mdfind`, and the Grep and
   Glob tools, are blocked when a root they would walk is one the policy lists (for example `/` or
-  the home folder). Roots are resolved for `~`, `$HOME`, a leading `cd` and the event's working
+  the home folder), and so is an unquoted zsh `**` glob under such a root. Roots are resolved
+  for `~`, `$HOME`, `$USER`, `$(whoami)`, `$(pwd)`, a leading `cd` and the event's working
   directory. A named path that is not itself a listed root passes, and so does an explicit depth
   limit within the policy's `max_depth`. `mdfind` needs `-onlyin` with an unblocked folder.
 - **power**: `shutdown`, `reboot`, `halt`, `launchctl reboot`, `launchctl bootout` of a whole
@@ -167,17 +168,22 @@ Four rule families, each switched on in the policy:
   update, stopping `loginwindow` or `WindowServer`, and AppleScript given with `-e` or a heredoc
   that tells System Events, Finder or loginwindow to restart, shut down or log out.
 - **keychain**: `security find-generic-password`, `find-internet-password`, `dump-keychain` and
-  `export`, any argument, redirect or tool path inside the policy's keychain folders, and (when
+  `export`, interactive `security -i`, git's osxkeychain credential helper (`git
+  credential-osxkeychain`, `git credential fill`), any argument, redirect or tool path inside the policy's keychain folders, and (when
   the policy says so) a `keychain:` reference to `bf-secret`.
 - **build**: `xcodebuild` (except information flags such as `-version` and `-list`),
-  `simctl boot`, `launch`, `install` and `io` capture, `swift test`, and the scripts, commands
+  `simctl boot`, `launch`, `install` and `io` capture, `swift test`, opening the Simulator app,
+  `react-native run-ios`, package scripts named for iOS (`npm run ios`, `yarn ios:dev`), and the
+  scripts, commands
   and MCP tools the policy lists, unless they run under the policy's lock wrapper
   (`<wrapper> run <label> [--timeout MIN] -- <command>`). Runners such as `sudo`, `env`, `nice`,
   `taskpolicy`, `xcrun`, `bf-secret ... --` and `with-*` are looked through. Setting `MBL_ROOT`
-  or `MBL_SKIP_FOREIGN` voids the wrapper.
+  or `MBL_SKIP_FOREIGN` voids the wrapper, and a build started in the background (`&`) inside
+  the wrapper counts as outside it, because it can outlive the lock.
 
 Like the secret rules, these judge parsed commands, so a commit message, heredoc body, `echo` or
-search pattern that only mentions a command passes. They cannot see inside scripts, interpreters
+search pattern that only mentions a command passes. MCP tools that run shell text on this
+machine (`mcp__terminal__run_in_terminal`) are judged as shell commands. They cannot see inside scripts, interpreters
 or AppleScript files; only scripts the policy names are judged by name. A command whose text
 cannot be parsed is blocked only when it names a guarded program. The policy's canary command is
 always blocked, which proves the hook is live.
@@ -191,7 +197,10 @@ off per rule. A call the secret rules block keeps their message and has no overr
 
 If the installed policy or the host module cannot be loaded, the hook runs in a degraded mode: it
 blocks the guarded program families, the search tools and keychain paths, names the broken file,
-and lets everything else through, so the session update check can still install a fix.
+and lets everything else through, so the session update check can still install a fix. Once the
+updater has installed a policy, its receipt (`~/.local/share/borrowedfire-sync/host-guard.json`)
+records the policy's digest: a policy that is then missing or changed puts the hook in degraded
+mode instead of switching the rules off, until the update check reinstalls it.
 
 ### Plan assist
 

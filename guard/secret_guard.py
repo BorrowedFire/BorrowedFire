@@ -26,6 +26,7 @@ the secret rules pass. Without that file the host rules do nothing.
 """
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -1166,6 +1167,10 @@ def strings_in(value):
             yield from strings_in(item)
 
 
+# MCP tools whose command field is shell text run on this machine.
+SHELL_MCP_TOOLS = {'mcp__terminal__run_in_terminal'}
+
+
 def check_secrets(tool, data):
     """The secret rules. Returns (command, tree) for a shell call, else (None, None)."""
     if tool == 'Read' or (not tool and 'file_path' in data):
@@ -1178,7 +1183,8 @@ def check_secrets(tool, data):
                 is_secret_path(part) for part in target.split()):
             raise Block('this search would print lines from a credentials file')
         return None, None
-    if not tool.startswith('mcp__') and ('command' in data or 'cmd' in data):
+    if (not tool.startswith('mcp__') or tool in SHELL_MCP_TOOLS) and (
+            'command' in data or 'cmd' in data):
         return check_shell(data.get('command', data.get('cmd')))
     for text in strings_in(data):
         if 'decrypted_secrets' in text:
@@ -1201,6 +1207,7 @@ def check_pre(event):
 # ---------------------------------------------------------------------------------------------
 
 HOST_POLICY_VARIABLE = 'BORROWEDFIRE_HOST_POLICY'
+HOST_RECEIPT_VARIABLE = 'BORROWEDFIRE_HOST_RECEIPT'
 HOST_HEADER = 'BLOCKED by the Borrowed Fire host guard'
 # Degraded mode: what stays blocked when the policy or the host module cannot be loaded.
 DEGRADED_PROGRAMS = {
@@ -1234,8 +1241,43 @@ def load_host_module():
     return module
 
 
+def host_receipt_path():
+    """The updater's record of the policy it installed, beside its config."""
+    if os.environ.get(HOST_RECEIPT_VARIABLE):
+        return os.environ[HOST_RECEIPT_VARIABLE]
+    if os.environ.get(HOST_POLICY_VARIABLE):
+        return None                # a test policy has no updater receipt
+    return os.path.join(os.path.expanduser('~'), '.local', 'share', 'borrowedfire-sync',
+                        'host-guard.json')
+
+
+def receipt_mismatch(policy_path):
+    """Why the installed policy no longer matches the updater's receipt, or None."""
+    receipt_path = host_receipt_path()
+    if not receipt_path:
+        return None
+    try:
+        with open(receipt_path) as handle:
+            recorded = json.load(handle).get('policy')
+    except (OSError, ValueError, AttributeError):
+        return None                # no receipt: the updater did not install a policy
+    if not isinstance(recorded, str):
+        return None
+    try:
+        with open(policy_path, 'rb') as handle:
+            data = handle.read()
+    except OSError:
+        return 'the installed host policy is missing'
+    if hashlib.sha256(data).hexdigest() != recorded:
+        return 'the installed host policy was changed outside the updater'
+    return None
+
+
 def check_host(event, tool, data, command, tree):
     policy_path = host_policy_path()
+    mismatch = receipt_mismatch(policy_path)
+    if mismatch:
+        return degraded(tool, data, command, tree, policy_path, OSError(mismatch))
     if not os.path.lexists(policy_path):
         return                     # no policy installed: no host rules
     module_path = os.path.join(guard_dir(), 'host_guard.py')
@@ -1580,7 +1622,7 @@ def run_wrapper(argv):
 # Hook registration (install.sh)
 # ---------------------------------------------------------------------------------------------
 
-CLAUDE_PRE_MATCHER = 'Bash|Read|Grep|Glob|mcp__.*'
+CLAUDE_PRE_MATCHER = 'Bash|Read|Grep|Glob|Monitor|mcp__.*'
 CODEX_PRE_MATCHER = '^(Bash|mcp__.*)$'
 
 
