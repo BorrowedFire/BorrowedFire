@@ -270,7 +270,7 @@ def verify_install(repo, harnesses, contexts=None):
     verify_guard(repo, harnesses, Path.home())
 
 
-GUARD_FILES = ('secret-guard', 'secret_guard.py')
+GUARD_FILES = ('secret-guard', 'host_guard.py', 'secret_guard.py')
 
 
 def verify_guard(repo, harnesses, home):
@@ -772,6 +772,136 @@ def sync_identity(config, brain, revision, state):
     finally:
         sys.dont_write_bytecode = previous_bytecode
 
+HOST_POLICY = 'host-policy.json'
+HOST_RULES = 'borrowedfire-host.rules'
+
+
+def committed_brain_file(brain, revision, path, suffix, label):
+    """Bytes of a brain file under config/, checked against the synchronized commit."""
+    if not isinstance(path, str):
+        raise Blocked(label + ' path must be a string')
+    relative = Path(path)
+    if relative.is_absolute() or '..' in relative.parts or relative.parts[:1] != ('config',) \
+            or relative.suffix != suffix:
+        raise Blocked(label + ' must be a ' + suffix + ' file under brain config')
+    if any((brain / Path(*relative.parts[:i])).is_symlink() for i in range(1, len(relative.parts) + 1)):
+        raise Blocked(label + ' must not use symlinks')
+    data = (brain / relative).read_bytes()
+    algorithm = git(brain, 'rev-parse', '--show-object-format')
+    oid = hashlib.new(algorithm, b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+    if oid != git(brain, 'rev-parse', revision + ':' + path):
+        raise Blocked(label + ' differs from the synchronized commit: ' + path)
+    return data
+
+
+def host_guard_targets(home):
+    codex_root = Path(os.environ.get('CODEX_HOME', home / '.codex'))
+    return {'policy': home / '.local/share/borrowedfire/guard' / HOST_POLICY,
+            'codex_rules': codex_root / 'rules' / HOST_RULES}
+
+
+def host_engine(config):
+    source = Path(config['source']) / 'guard/host_guard.py'
+    if not source.is_file():
+        raise Blocked('Reviewed source does not support the host guard yet')
+    previous_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location('host_guard', source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = previous_bytecode
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def remove_host_file(target, recorded):
+    """Remove a file this updater installed; leave a locally changed one and say so."""
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink() or not target.is_file() or digest(target.read_bytes()) != recorded:
+        raise Blocked('Installed host guard file has local changes; left in place: ' + str(target))
+    target.unlink()
+
+
+def sync_host_guard(config, brain, revision, state, home=None):
+    """Install the opt-in host policy and Codex host rules from the brain, or remove them when
+    the updater key is gone. A policy the reviewed engine rejects never replaces the installed
+    one, and a locally edited installed file is never overwritten."""
+    home = home or Path.home()
+    targets = host_guard_targets(home)
+    receipt_path = state / 'host-guard.json'
+    try:
+        receipt = json.loads(receipt_path.read_text())
+    except FileNotFoundError:
+        receipt = {}
+    if not isinstance(receipt, dict):
+        raise Blocked('Host guard receipt is not an object: ' + str(receipt_path))
+    setting = config.get('host_guard')
+    if not setting:
+        for key, target in targets.items():
+            if key in receipt:
+                remove_host_file(target, receipt[key])
+                del receipt[key]
+                write_json(receipt_path, receipt)
+        receipt_path.unlink(missing_ok=True)
+        return {'status': 'current', 'removed': True}
+    if not isinstance(setting, dict) or set(setting) - {'policy', 'codex_rules'} or 'policy' not in setting:
+        raise Blocked('host_guard must name a policy and optionally codex_rules under brain config')
+    if git(brain, 'rev-parse', 'HEAD') != revision:
+        raise Blocked('Brain changed during host guard installation')
+    planned = {'policy': committed_brain_file(brain, revision, setting['policy'], '.json', 'Host guard policy')}
+    codex_enrolled = any(Path(h['skills']).parent == targets['codex_rules'].parent.parent
+                         for h in config.get('harnesses', []))
+    if setting.get('codex_rules') and codex_enrolled:
+        planned['codex_rules'] = committed_brain_file(brain, revision, setting['codex_rules'], '.rules',
+                                                      'Codex host rules')
+    engine = host_engine(config)
+    try:
+        engine.parse_policy(planned['policy'])
+    except engine.PolicyError as exc:
+        raise Blocked('Host guard policy rejected by the reviewed engine; installed policy kept: '
+                      + setting['policy'] + ': ' + str(exc))
+    for key, target in targets.items():
+        if target.is_symlink() or target.parent.is_symlink() or (target.exists() and not target.is_file()):
+            raise Blocked('Host guard destination is not a regular file: ' + str(target))
+        if target.exists():
+            current = target.read_bytes()
+            if current != planned.get(key) and digest(current) != receipt.get(key):
+                raise Blocked('Installed host guard file has local changes; left untouched: ' + str(target))
+    for key, target in targets.items():
+        if key not in planned:
+            if key in receipt:
+                remove_host_file(target, receipt.pop(key))
+                write_json(receipt_path, receipt)
+            continue
+        data = planned[key]
+        if not target.exists() or target.read_bytes() != data:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp = tempfile.mkstemp(dir=target.parent, prefix='.host-guard-')
+            try:
+                with os.fdopen(fd, 'wb') as handle:
+                    handle.write(data)
+                os.chmod(temp, 0o644)
+                os.replace(temp, target)
+            except BaseException:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+                raise
+        receipt[key] = digest(data)
+        write_json(receipt_path, receipt)
+    try:
+        engine.load_policy(str(targets['policy']))
+    except (OSError, engine.PolicyError) as exc:
+        raise Blocked('Installed host guard policy does not load: ' + str(targets['policy']) + ': ' + str(exc))
+    return {'status': 'current', 'policy': setting['policy'],
+            'installed': sorted(str(targets[key]) for key in planned)}
+
+
 def lint_ci(config, state):
     """Report CI-rule findings once per check. Advisory only: it never blocks the update."""
     try:
@@ -847,6 +977,14 @@ def main():
                 status['git_identity'] = sync_identity(config, brain, status['prometheus']['revision'], state)
             except (Blocked, OSError, ValueError) as exc:
                 status['git_identity'] = {'status': 'blocked', 'reason': str(exc)}
+        if config.get('host_guard') or (state / 'host-guard.json').exists():
+            try:
+                if config.get('host_guard') and any(status[key]['status'] != 'current'
+                                                    for key in ('prometheus', 'borrowedfire')):
+                    raise Blocked('Waiting for current reviewed source and Prometheus')
+                status['host_guard'] = sync_host_guard(config, brain, status['prometheus'].get('revision'), state)
+            except (Blocked, OSError, ValueError) as exc:
+                status['host_guard'] = {'status': 'blocked', 'reason': str(exc)}
         if status['borrowedfire']['status'] == 'current':
             status['ci_lint'] = lint_ci(config, state)
         write_json(status_path, status)
