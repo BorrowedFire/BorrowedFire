@@ -167,12 +167,19 @@ GLOB = re.compile(r'[*?[]')
 UNKNOWN_CWD = '\0unknown working directory'
 
 
+USER_VARIABLE = re.compile(r'\$(?:\{(?:USER|LOGNAME)\}|(?:USER|LOGNAME)(?![A-Za-z0-9_]))')
+# Command substitutions whose output the guard can know: the user's name.
+USER_COMMANDS = (['whoami'], ['id', '-un'], ['id', '-u', '-n'], ['logname'])
+
+
 def normalize(path, home, cwd):
     """Resolve ~, $HOME and a relative path against cwd, then normalize lexically (no
     filesystem access). Returns None when the path cannot be resolved, and UNKNOWN_CWD for
     a relative path when the working directory is unknown."""
     if not isinstance(path, str) or not path or '\0' in path:
         return None
+    user = posixpath.basename(home.rstrip('/'))
+    path = USER_VARIABLE.sub(user, path).replace('${HOME}', '$HOME')
     if path == '~' or path.startswith('~/'):
         path = home + path[1:]
     elif path == '$HOME' or path.startswith('$HOME/'):
@@ -330,6 +337,14 @@ XCODEBUILD_JOBS = {'build', 'build-for-testing', 'analyze', 'archive', 'test',
                    '-exportArchive', '-exportNotarizedApp', '-exportLocalizations',
                    '-importLocalizations'}
 PACKAGE_RUNNERS = {'npx', 'bunx', 'pnpx', 'yarn', 'pnpm', 'npm', 'bun'}
+SCRIPT_RUNNERS = {'npm', 'pnpm', 'bun', 'yarn'}
+BUILTIN_BUILD_COMMANDS = [['react-native', 'run-ios']]
+SIMULATOR_APP = re.compile(r'(?i)^(?:.*/)?simulator(?:\.app)?/?$')
+
+
+def ios_script(name):
+    """A package script named for an iOS build or run: ios, run:ios, ios:dev, test:ios."""
+    return 'ios' in re.split(r'[:._-]', name.lower())
 
 BASE_GUARDED = ['find', 'gfind', 'bfs', 'fd', 'fdfind', 'rg', 'grep', 'egrep', 'fgrep', 'ggrep',
                 'ag', 'mdfind', 'shutdown', 'reboot', 'halt', 'osascript', 'launchctl',
@@ -461,20 +476,39 @@ class Checker:
             own_shell = len(pipeline) == 1 and not background
             outer = box
             before = outer[0]
+            stage_lock = lock and not background     # the lock ends before a background job
             for index, stage in enumerate(pipeline):
                 # zsh runs a pipeline's last stage in the current shell; bash does not.
                 last_shared = not background and index == len(pipeline) - 1
                 box = outer if own_shell or last_shared else [outer[0]]
                 for redir in stage.redirs:
-                    self.redirect(redir, box, lock)
+                    self.redirect(redir, box, stage_lock)
                 if isinstance(stage, self.sg.Group):
                     # A subshell's cd does not change the parent's directory.
-                    self.seq(stage.body, [box[0]] if stage.subshell else box, lock)
+                    self.seq(stage.body, [box[0]] if stage.subshell else box, stage_lock)
                 else:
-                    self.command(stage, box, lock, piped=index > 0)
+                    self.command(stage, box, stage_lock, piped=index > 0)
             box = outer
             if not own_shell and not background and box[0] != before:
                 box[0] = UNKNOWN_CWD     # zsh keeps the last stage's cd, bash does not
+
+    def expand(self, word, cwd):
+        """The word's text with $(whoami), $(id -un) and $(pwd) filled in where known."""
+        text = word.text
+        for _kind, seq in word.subs:
+            if '\0' not in text:
+                break
+            known = None
+            if len(seq) == 1 and len(seq[0]) == 1 and not isinstance(seq[0][0], self.sg.Group):
+                inner = [w.text for w in seq[0][0].words]
+                if inner in USER_COMMANDS:
+                    known = posixpath.basename(self.home)
+                elif inner == ['pwd'] and cwd and cwd != UNKNOWN_CWD:
+                    known = cwd
+            if known is None:
+                break
+            text = text.replace('\0', known, 1)
+        return text
 
     def subs(self, word, box, lock):
         for _kind, seq in word.subs:
@@ -525,7 +559,11 @@ class Checker:
                 box = [box[0]]       # a background subshell: its cd does not persist
             words = words[1:]
         if words:
-            self.program([w.text for w in words], cmd, box, lock, piped)
+            texts = [self.expand(w, box[0]) for w in words]
+            for word, text in zip(words, texts):
+                if not word.quoted and '**' in text:
+                    self.check_root('a ** glob', text, box[0], None)
+            self.program(texts, cmd, box, lock, piped)
 
     def unwrap(self, prog, args):
         """The command a runner starts, or None when it starts nothing."""
@@ -881,6 +919,13 @@ class Checker:
                 i += 2 if rest[i] == '-p' else 1
             if i < len(rest) and rest[i] in KEYCHAIN_READS:
                 self.hit('keychain', "'security %s' reads the login keychain directly" % rest[i])
+        if prog == 'security' and not [a for a in rest if not a.startswith('-')]:
+            if '-i' in rest or not rest:
+                self.hit('keychain', "interactive 'security' reads commands from its input, "
+                         "keychain reads included")
+        if prog == 'git-credential-osxkeychain' or (prog == 'git' and (
+                'credential-osxkeychain' in rest or rest[-1:] == ['fill'] and 'credential' in rest)):
+            self.hit('keychain', "git's osxkeychain credential helper reads the login keychain")
         if prog in ARG_PRINTERS:
             return
         operands = self.searcher_files(prog, rest) if prog in SEARCHERS else rest
@@ -959,7 +1004,8 @@ class Checker:
                 return 'simctl ' + sub
             if sub == 'io' and not (len(operands) > 2 and operands[2] in ('enumerate', 'poll')):
                 return 'simctl io'
-            if sub == 'bootstatus' and '-b' in rest:
+            if sub == 'bootstatus' and any(
+                    a.startswith('-') and not a.startswith('--') and 'b' in a[1:] for a in rest):
                 return 'simctl bootstatus -b'
             return None
         if prog in ('swift', 'swift-test'):
@@ -971,12 +1017,28 @@ class Checker:
             return prog
         if prog in ('source', '.') and rest and basename(rest[0]) in self.scripts:
             return basename(rest[0])
+        if prog == 'open':
+            options = [a for a in rest if a.startswith('-')]
+            for i, a in enumerate(rest):
+                value = rest[i + 1] if i + 1 < len(rest) else ''
+                if (a == '-a' and SIMULATOR_APP.match(value)) or \
+                        (a == '-b' and value.lower() == 'com.apple.iphonesimulator') or \
+                        (not a.startswith('-') and SIMULATOR_APP.match(a) and '-a' not in options):
+                    return 'open Simulator'
+            return None
         words = list(args)
         if prog in PACKAGE_RUNNERS:
             words = [a for a in words[1:] if not a.startswith('-')]
+            if prog in SCRIPT_RUNNERS:
+                script = words[1:2] if words[:1] == ['run'] or words[:1] == ['run-script'] else (
+                    words[:1] if prog in ('yarn', 'pnpm', 'bun') else [])
+                if script and ios_script(script[0]):
+                    return '%s run %s' % (prog, script[0])
             if words[:1] and words[0] in ('exec', 'x', 'dlx'):
                 words = words[1:]
-        for command in self.commands:
+            if words and '@' in words[0][1:]:
+                words[0] = words[0][:words[0].index('@', 1)]    # expo@latest is expo
+        for command in self.commands + BUILTIN_BUILD_COMMANDS:
             if len(words) >= len(command) and basename(words[0]) == command[0] and \
                     words[1:len(command)] == command[1:]:
                 return ' '.join(command)

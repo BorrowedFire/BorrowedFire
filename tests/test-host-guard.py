@@ -8,6 +8,7 @@ so a private policy can be checked against this matrix without entering the repo
 test works on a copy in a temporary folder, so acks and logs never touch the original.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -28,6 +29,8 @@ POLICY = Path(os.environ.get('HOST_GUARD_TEST_POLICY') or ROOT / 'tests/fixtures
 HOME = os.path.join('/Users', 'tester')
 REPO = HOME + '/Developer/example/app'
 CANARY = json.loads(POLICY.read_text())['canary']
+# A real machine policy may switch the override off for some rules.
+OVERRIDABLE = json.loads(POLICY.read_text())['override']['rules']
 
 spec = importlib.util.spec_from_file_location('host_guard', GUARD / 'host_guard.py')
 host = importlib.util.module_from_spec(spec)
@@ -35,6 +38,7 @@ spec.loader.exec_module(host)
 
 GATED = host.GATED
 SIM = 'mcp__Claude_Code_iOS_Simulator__control'
+TERMINAL = 'mcp__terminal__run_in_terminal'
 
 
 def bash(command, cwd=REPO):
@@ -277,6 +281,23 @@ MUST_PASS = [
     ('U2', bash('true | cd src; git status')),
     # Second owner extension (batch 5).
     ('U2', bash('find / -maxdepth 1 -exec echo {} +')),
+    # Red-team fixes (2026-12-20): ordinary work next to the new blocks.
+    ('R1', tool('Monitor', command='tail -f build.log')),
+    ('R1', tool(TERMINAL, command='git status')),
+    ('R2', bash('ls Sources/**/*.swift')),
+    ('R2', bash('ls ~/Developer/**/*.md')),
+    ('R2', bash("ls '**/*.md'", cwd=HOME)),
+    ('R2', bash('git commit -m "fix **bold** text"', cwd=HOME)),
+    ('R2', bash('find /Users/$USER/Developer -name x')),
+    ('R2', bash('cd /Users/$(whoami)/Developer && rg foo')),
+    ('R4', bash('npm run dev')),
+    ('R4', bash('yarn add ios-sim-helper')),
+    ('R4', bash('pnpm run typecheck')),
+    ('R4', bash('open -a Xcode App.xcodeproj')),
+    ('R4', bash('open http://localhost:3000')),
+    ('R4', bash('mac-build-lock run a -- xcodebuild test &')),
+    ('R5', bash('git config credential.helper')),
+    ('R5', bash('security find-identity -v -p codesigning')),
     ('U2', bash('time -p git status')),
     ('U2', bash('time git status')),
     ('U2', bash('grep --regexp foo README.md')),
@@ -288,6 +309,40 @@ MUST_PASS = [
 ]
 
 EXTRA_BLOCK = [
+    # Red-team fixes (2026-12-20). R1: tools that run shell text.
+    ('R1', 'search', tool('Monitor', command='find / -name x')),
+    ('R1', 'power', tool(TERMINAL, command='sudo shutdown -r now')),
+    ('R1', 'search', tool(TERMINAL, command='rg foo', cwd=HOME)),
+    ('R1', 'build', tool(TERMINAL, command='xcodebuild test -scheme App')),
+    ('R1', 'secret', tool(TERMINAL, command='op item get abc')),
+    # R2: the user's name and the working directory resolve; zsh ** walks.
+    ('R2', 'search', bash('find /Users/$USER -name x')),
+    ('R2', 'search', bash('find /Users/${USER} -name x')),
+    ('R2', 'search', bash('find "/Users/$(whoami)" -name x')),
+    ('R2', 'search', bash('find "$(pwd)" -name x', cwd=HOME)),
+    ('R2', 'search', bash('cd /Users/$LOGNAME && rg foo')),
+    ('R2', 'search', bash('ls ~/**/*.md')),
+    ('R2', 'search', bash('print -l ~/**/*.md')),
+    ('R2', 'search', bash('echo /**/x')),
+    ('R2', 'search', bash('ls **/*.md', cwd=HOME)),
+    ('R3', 'keychain', bash('cat /Users/$USER/Library/Keychains/login.keychain-db')),
+    # R4: builds behind package scripts, the Simulator app, and jobs that outlive the lock.
+    ('R4', 'build', bash('npm run ios')),
+    ('R4', 'build', bash('npm run build-ios')),
+    ('R4', 'build', bash('yarn ios')),
+    ('R4', 'build', bash('pnpm ios')),
+    ('R4', 'build', bash('bun run ios')),
+    ('R4', 'build', bash('npx expo@latest run:ios')),
+    ('R4', 'build', bash('npx react-native run-ios')),
+    ('R4', 'build', bash('open -a Simulator')),
+    ('R4', 'build', bash('open -b com.apple.iphonesimulator')),
+    ('R4', 'build', bash('xcrun simctl bootstatus ABC -bd')),
+    ('R4', 'build', bash("mac-build-lock run a -- sh -c 'xcodebuild test &'")),
+    ('R4', 'build', bash("mac-build-lock run a -- bash -c 'nohup xcodebuild test >b.log 2>&1 & disown'")),
+    # R5: keychain reads that are not security find-*.
+    ('R5', 'keychain', bash('printf "protocol=https\\nhost=github.com\\n\\n" | git credential-osxkeychain get')),
+    ('R5', 'keychain', bash('printf x | git credential fill')),
+    ('R5', 'keychain', bash('security -i')),
     # Third owner extension (batch 6).
     ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
     ('U3', 'power', bash('time -p ! reboot')),
@@ -394,7 +449,7 @@ class Matrix(Guard):
                     continue
                 label = 'canary' if rule == 'canary' else '%s rule' % rule
                 self.assertIn('Borrowed Fire host guard (%s)' % label, err)
-                if rule in host.RULES:
+                if rule in host.RULES and OVERRIDABLE[rule]:
                     self.assertIn(GATED, err)
                     self.assertRegex(err, r" ack %s [0-9a-f]{12} '<the owner's words>'" % rule)
                 else:
@@ -446,6 +501,12 @@ class Matrix(Guard):
 
 
 class Override(Guard):
+    def setUp(self):
+        super().setUp()
+        # These tests exercise the override itself, so every rule allows one.
+        self.edit_policy(lambda p: p['override']['rules'].update(
+            {rule: True for rule in host.RULES}))
+
     def blocked(self, event):
         code, err = self.pre(event)
         self.assertEqual(code, 2, err)
@@ -602,6 +663,33 @@ class Degraded(Guard):
         code, err = self.pre(bash('op item get abc'), launcher=launcher)
         self.assertEqual(code, 2)
         self.assertIn('secret guard', err)
+
+    def test_installed_policy_missing_or_changed_degrades(self):
+        # R6: once the updater has installed a policy, deleting or editing it does not switch
+        # the host rules off.
+        receipt = self.tmp / 'host-guard.json'
+        digest = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        receipt.write_text(json.dumps({'policy': digest}))
+        env = dict(self.env, BORROWEDFIRE_HOST_RECEIPT=str(receipt))
+        code, err = self.pre(bash('find / -name x'), env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('(search rule)', err)
+        self.assertEqual(self.pre(bash('git status'), env=env)[0], 0)
+        self.edit_policy(lambda p: p['search'].update(enabled=False))
+        code, err = self.pre(bash('find / -name x'), env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('changed outside the updater', err)
+        self.policy.unlink()
+        for event in (bash('find / -name x'), bash('sudo shutdown -r now'),
+                      bash('xcodebuild test'), bash('security dump-keychain')):
+            with self.subTest(event=event):
+                code, err = self.pre(event, env=env)
+                self.assertEqual(code, 2)
+                self.assertIn('degraded mode', err)
+                self.assertIn('policy is missing', err)
+        self.assertEqual(self.pre(bash('git status'), env=env)[0], 0)
+        receipt.unlink()           # no receipt: the updater never installed a policy
+        self.assertEqual(self.pre(bash('find / -name x'), env=env)[0], 0)
 
     def test_host_module_raising_on_load(self):
         self.assert_degraded(self.copy_guard('raise RuntimeError("broken")\n'), 'host_guard.py')
