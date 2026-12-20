@@ -173,6 +173,7 @@ It records tool names and field types only, never the command.
 bf-assist status [--flags] [--max-age SEC] [--json]
 bf-assist brief
 bf-assist eta add <due-UTC> <scope...>
+bf-assist eta new <label...>
 bf-assist ask list | ask done <n> <how>
 bf-assist ack rerun <run-id> <cause and what changed>
 bf-assist ack merge <pr> <why it is safe>
@@ -180,6 +181,10 @@ bf-assist handoff
 bf-assist fleet
 bf-assist memory-lint [DIR]
 ```
+
+`eta new` starts a new `## ` section in the ETA log. Run it once a build ships or a new plan starts, so
+the next ETA is measured from a fresh first ETA, not from work that already shipped. Status and
+`eta add` name the section they measure against.
 
 Pass `--project NAME` to work outside the project's folders. An ack lets the gate through for 20
 minutes. The merge gate trusts a status for 10 minutes.
