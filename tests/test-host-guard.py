@@ -321,6 +321,18 @@ MUST_PASS = [
                 'sed -n "${a},$((b+1))p" scripts/ci-local.sh > "$H/body.sh"')),
     ('N1', bash('sed -n 1,40p scripts/ci-local.sh')),
     ('N1', bash('shellcheck -S error scripts/ci-local.sh')),
+    ('G1', bash('bash "$HOME/bin/tool.sh" --verbose')),
+    ('G1', bash('for f in scripts/*.sh; do bash -n "$f"; done')),
+    ('G1', bash('sh -c "cd $DIR && git status"')),
+    ('G1', bash('env $VARS npm run lint')),
+    ('G1', bash('sudo $FLAGS launchctl list')),
+    ('G1', bash('nice -n $N git gc')),
+    ('G1', bash('env -i HOME=$HOME PATH=$PATH bash -lc "git status"')),
+    ('G1', bash('export PATH=$PATH:/opt/bin; mac-build-lock run a -- xcodebuild build')),
+    ('G2', bash('script -q /dev/null git log -1')),
+    ('G2', bash("script -q -c 'npm test' /dev/null")),
+    ('G2', bash('script -p session.log')),
+    ('G2', bash('mac-build-lock run a -- script -q /dev/null xcodebuild -scheme A build')),
     # The two read-only commands that were blocked after the 2026-12-21 rollout.
     ('N1', bash('python3 -I - <<\'EOF\'\np="scripts/ci-local.sh"; s=open(p).read()\nopen(p, "w").write(s.replace("old", "new", 1))\nEOF\nbash -n scripts/ci-local.sh && echo syntax-ok\ndiff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c)\na=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh')),
     ('N1', bash('bash -n scripts/ci-local.sh && echo syntax-ok; diff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) && echo "no new shellcheck findings"; H=/tmp/scratch/cancel-v3; rm -rf $H; mkdir -p $H; a=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); b=$(grep -n \'^  return "\\$status"\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh; wc -l $H/body.sh')),
@@ -387,6 +399,40 @@ EXTRA_BLOCK = [
     ('N1', 'build', bash('zsh -n --interactive scripts/ci-local.sh')),
     ('N1', 'build', bash('bash -n "$(xcodebuild -scheme A build)"')),
     ('N1', 'keychain', bash('bash -n < /Users/$USER/Library/Keychains/login.keychain-db')),
+    # G1: an option word made by a variable, a substitution or a glob may expand to any
+    # options or to nothing, so every later word is judged as the script and as shell text.
+    ('G1', 'build', bash("O=--exec; zsh \"$O\" -c 'xcodebuild build'")),
+    ('G1', 'build', bash("O=--exec; zsh -n \"$O\" -c 'xcodebuild build'")),
+    ('G1', 'build', bash("zsh $O 'xcodebuild build'")),
+    ('G1', 'build', bash("zsh -c $EMPTY 'xcodebuild build'")),
+    ('G1', 'build', bash("zsh \"-$F\" 'xcodebuild build'")),
+    ('G1', 'build', bash("zsh $(echo -c) 'xcodebuild build'")),
+    ('G1', 'build', bash("zsh -[c] 'xcodebuild build'")),
+    ('G1', 'build', bash("zsh -n -o $OPT -c 'xcodebuild build'")),
+    ('G1', 'build', bash('bash -n "$O" scripts/ci-local.sh')),
+    ('G1', 'build', bash("bash $O <<'EOF'\nxcodebuild build\nEOF")),
+    ('G1', 'search', bash("zsh $O -c 'find / -name x'")),
+    ('G1', 'power', bash("bash $O 'shutdown -h now'")),
+    ('G1', 'build', bash('env $OPTS xcodebuild build')),
+    ('G1', 'build', bash('env "-$X" dummy xcodebuild build')),
+    ('G1', 'build', bash('sudo $FLAGS xcodebuild build')),
+    ('G1', 'search', bash('env $OPTS find . -name x')),
+    ('G1', 'build', bash('env MBL_ROOT=$X mac-build-lock run a -- xcodebuild build')),
+    ('G1', 'build', bash('env $A mac-build-lock run a -- xcodebuild build')),
+    ('G1', 'build', bash('export "$V"; mac-build-lock run a -- xcodebuild build')),
+    # G2: script runs its command in a pty: script [-q] [-t time] file command (macOS) or
+    # script -c 'command' file (Linux).
+    ('G2', 'build', bash('script -q /dev/null xcodebuild build')),
+    ('G2', 'build', bash('script -t 0 log.txt xcodebuild build')),
+    ('G2', 'build', bash('script -aq out.log bash -c "xcodebuild build"')),
+    ('G2', 'build', bash("script -q -c 'xcodebuild build' /dev/null")),
+    ('G2', 'build', bash("script -qc 'xcodebuild build' /dev/null")),
+    ('G2', 'build', bash("script --command='xcodebuild build' /dev/null")),
+    ('G2', 'build', bash("script -q $OPT 'xcodebuild build' /dev/null")),
+    ('G2', 'build', bash('/usr/bin/script -q /dev/null ./scripts/ci-local.sh')),
+    ('G2', 'search', bash('script -q /dev/null find / -name x')),
+    ('G2', 'power', bash('script -q /dev/null sudo shutdown -h now')),
+    ('G2', 'keychain', bash('script -q /dev/null security find-generic-password -s x')),
     # Third owner extension (batch 6).
     ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
     ('U3', 'power', bash('time -p ! reboot')),
@@ -641,6 +687,34 @@ class Override(Guard):
         code, out = self.ack('power', host.fingerprint('Bash', {}, 'sudo reboot'), 'ok')
         self.assertEqual(code, 1)
         self.assertIn('no override', out)
+
+    def test_blocks_without_override_are_recorded(self):
+        # G3: a watch on host-acks.json sees every block. A block the policy allows no
+        # override for is recorded with override false, and an ack cannot use it.
+        self.edit_policy(lambda p: p['override']['rules'].update(power=False, keychain=False))
+        for command in ('sudo reboot', 'find / -name x; sudo reboot',
+                        'security find-generic-password -s x', CANARY):
+            with self.subTest(command=command):
+                self.assertEqual(self.pre(bash(command))[0], 2)
+        state = json.loads((self.tmp / 'host-acks.json').read_text())
+        seen = [(b['rule'], b['command'], b['override']) for b in state['blocks']]
+        self.assertEqual(seen, [
+            ('power', 'sudo reboot', False),
+            ('search', 'find / -name x; sudo reboot', False),
+            ('power', 'find / -name x; sudo reboot', False),
+            ('keychain', 'security find-generic-password -s x', False),
+            ('canary', CANARY, False)])
+        self.assertEqual((self.tmp / 'host-acks.json').stat().st_mode & 0o777, 0o600)
+        mixed = state['blocks'][1]['fingerprint']
+        self.assertEqual(mixed, host.fingerprint('Bash', {}, 'find / -name x; sudo reboot', REPO))
+        code, out = self.ack('search', mixed, 'ok')
+        self.assertEqual(code, 1)
+        self.assertIn('no recent search block', out)
+        self.assertEqual(self.pre(bash('find / -name x; sudo reboot'))[0], 2)
+        self.assertEqual(self.log(), [])
+        rule, print_ = self.blocked(bash('find / -name y'))        # overridable: as before
+        self.assertEqual(self.ack(rule, print_, 'ok')[0], 0)
+        self.assertEqual(self.pre(bash('find / -name y'))[0], 0)
 
     def test_two_rules_need_two_acks(self):
         event = bash('find / -name x; sudo reboot')

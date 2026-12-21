@@ -365,6 +365,12 @@ def basename(text):
     return text.rstrip('/').rsplit('/', 1)[-1]
 
 
+def dynamic(text):
+    """A word only the shell can spell out: a variable, a command substitution (kept as \\0)
+    or a glob. It may become any option, several words or none at all."""
+    return any(c in text for c in '$\0*?[')
+
+
 def options_and_operands(args, values):
     """Split words into options and operands; options in `values` take the next word."""
     operands, i = [], 0
@@ -586,6 +592,10 @@ class Checker:
                     self.lock_void = True
                 i += 1
                 continue
+            if dynamic(a):
+                if prog in ('env', 'sudo'):
+                    self.lock_void = True      # env $A may set MBL_ROOT
+                return args[i:]  # options only the shell knows; program judges each start
             if a.startswith('-') and a != '-':
                 cluster = cluster_value(a, values) if prog in CLUSTER_RUNNERS and \
                     not a.startswith('--') and a not in values else None
@@ -606,6 +616,14 @@ class Checker:
             if rest:
                 chdir = runner_directory(prog, args[1:len(args) - len(rest)])
                 child_box = box if chdir is None else [self.norm(chdir, box[0])]
+                if dynamic(rest[0]):
+                    # env $OPTS xcodebuild build: $OPTS may be options with values or nothing,
+                    # so any later word may start the command. $OPTS may hold env -C DIR.
+                    if prog in RUNNER_CHDIR:
+                        child_box = [UNKNOWN_CWD]
+                    for start in range(1, len(rest)):
+                        self.program(rest[start:], cmd, child_box, lock, piped)
+                    return
                 self.program(rest, cmd, child_box, lock, piped)
             return
         if prog == self.wrapper:
@@ -626,6 +644,9 @@ class Checker:
             if args[1:]:
                 self.program(args[1:], cmd, box, lock, piped)
             return
+        if prog == 'script':
+            self.pty_script(args, cmd, box, lock, piped)
+            return
         if prog in SHELLS or prog == 'eval':
             self.shell(prog, args, cmd, box, lock)
             return
@@ -635,7 +656,8 @@ class Checker:
             self.change_directory(prog, args, box)
             return
         if prog in ('export', 'declare', 'typeset', 'local', 'readonly'):
-            if any(a.split('=', 1)[0] in LOCK_TEST_VARIABLES for a in args[1:]):
+            if any(a.split('=', 1)[0] in LOCK_TEST_VARIABLES or dynamic(a.split('=', 1)[0])
+                   for a in args[1:]):
                 self.lock_void = True
             return
         if prog == 'osascript':
@@ -644,6 +666,30 @@ class Checker:
         self.power(prog, args)
         self.keychain(prog, args, box[0])
         self.build(prog, args, lock)
+
+    def pty_script(self, args, cmd, box, lock, piped):
+        """script runs a command in a pty: script [-aeFkqr] [-t time] [file [command ...]] on
+        macOS, script [-q] -c 'command' [file] on Linux. Options and the log file come first,
+        and their values cannot be told apart from the command without the platform, so every
+        later start is judged as a command, and every -c value as shell text."""
+        for start in range(1, len(args)):
+            self.program(args[start:], cmd, box, lock, piped)
+        for k, a in enumerate(args[1:], 1):
+            following = args[k + 1] if k + 1 < len(args) else None
+            if a == '--command':
+                value = following
+            elif a.startswith('--command='):
+                value = a.split('=', 1)[1]
+            elif dynamic(a):
+                for word in args[k + 1:]:          # script -q $OPT 'xcodebuild build'
+                    self.nested(word, box, lock)
+                break
+            elif a.startswith('-') and not a.startswith('--') and 'c' in a[1:]:
+                value = a[a.index('c', 1) + 1:] or following      # -qc CMD or -qcCMD
+            else:
+                value = None
+            if value:
+                self.nested(value, box, lock)
 
     def lock_child(self, args):
         """mac-build-lock run LABEL [--timeout MIN] -- command: (command, True). Without the
@@ -667,6 +713,14 @@ class Checker:
         i, run_string, from_stdin, noexec, plain = 1, False, False, False, True
         while i < len(args):
             a = args[i]
+            if dynamic(a):
+                # O=-c; zsh $O 'xcodebuild build': the word may be options or nothing, so any
+                # later word may be the script or the command string. Judge each as both.
+                for word in args[i:]:
+                    self.build_script(basename(word), lock)
+                    self.nested(word, box, lock)
+                self.stdin_scripts(cmd, box, lock)
+                return
             if a == '--':
                 i += 1
                 break
@@ -696,6 +750,8 @@ class Checker:
                     elif ch in 'oO' and k < len(a) - 1:
                         plain = False        # an attached option name, as in zsh -oexec
                         break
+                    elif ch in 'oO' and i < len(args) and dynamic(args[i]):
+                        plain = False        # -o $NAME: the next pass judges the word
                     elif ch in 'oO' and i < len(args):
                         if ch == 'o' and args[i].lower().replace('_', '') == 'noexec':
                             noexec = True
@@ -717,6 +773,10 @@ class Checker:
         if i < len(args) and not from_stdin:
             self.build_script(basename(args[i]), lock)     # a script file we cannot read
             return
+        self.stdin_scripts(cmd, box, lock)
+
+    def stdin_scripts(self, cmd, box, lock):
+        """A here-document or here-string a shell reads as its script."""
         for redir in cmd.redirs:
             if redir.op in ('<<', '<<-', '<<<') and redir.target is not None:
                 self.nested(redir.target.text, box, lock)
@@ -1190,13 +1250,15 @@ def summary(tool, data, command):
     return text if len(text) <= 4000 else text[:3997] + '...'
 
 
-def remember_block(policy_path, rule, print_, what, now):
+def remember_block(policy_path, rule, print_, what, now, override=True):
+    """Record a block so a watch on host-acks.json sees every one. An ack needs a record with
+    an override; a block the policy allows no override for is recorded with override false."""
     blocks, _log, lock = state_files(policy_path)
     try:
         with StateLock(lock):
             state = read_state(blocks)
             state['blocks'].append({'rule': rule, 'fingerprint': print_, 'command': what,
-                                    'time': now})
+                                    'time': now, 'override': override})
             write_state(blocks, state, now)
     except OSError:
         pass      # without a record the ack is refused, so the block still holds
@@ -1252,7 +1314,7 @@ def record_ack(argv, policy_path, launcher):
     with StateLock(lock):
         state = read_state(blocks)
         block = next((b for b in reversed(state['blocks']) if b.get('rule') == rule and
-                      b.get('fingerprint') == print_), None)
+                      b.get('fingerprint') == print_ and b.get('override') is not False), None)
         if block is None:
             return 1, ('secret-guard: no recent %s block has fingerprint %s; run the command '
                        'first and copy the line from its block message' % (rule, print_))
@@ -1336,11 +1398,11 @@ def check(event, tool, data, command, tree, policy, policy_path, sg, launcher):
     others = [r for r, _ in checker.found[1:] if r != rule]
     if others:
         message += ' The same call also breaks the %s rule.' % ', '.join(sorted(set(others)))
-    if not overridable:
-        return message + ' ' + NO_OVERRIDE
     what = summary(tool, data, command)
     for each in rules:
-        remember_block(policy_path, each, print_, what, now)
+        remember_block(policy_path, each, print_, what, now, overridable)
+    if not overridable:
+        return message + ' ' + NO_OVERRIDE
     acks = ' && '.join("%s ack %s %s '<the owner's words>'" % (shlex.quote(launcher), r,
                                                                    print_) for r in rules)
     return ('%s %s To record that approval, run this as its own command, with the owner\'s '
