@@ -177,7 +177,8 @@ Four rule families, each switched on in the policy:
   scripts, commands
   and MCP tools the policy lists, unless they run under the policy's lock wrapper
   (`<wrapper> run <label> [--timeout MIN] -- <command>`). Runners such as `sudo`, `env`, `nice`,
-  `taskpolicy`, `xcrun`, `bf-secret ... --` and `with-*` are looked through. Setting `MBL_ROOT`
+  `taskpolicy`, `xcrun`, `bf-secret ... --`, `with-*` and the `script` pty wrapper are looked
+  through. Setting `MBL_ROOT`
   or `MBL_SKIP_FOREIGN` voids the wrapper, and a build started in the background (`&`) inside
   the wrapper counts as outside it, because it can outlive the lock.
 
@@ -186,7 +187,12 @@ search pattern that only mentions a command passes. MCP tools that run shell tex
 machine (`mcp__terminal__run_in_terminal`) are judged as shell commands. They cannot see inside scripts, interpreters
 or AppleScript files; only scripts the policy names are judged by name, and a shell started
 with only `-n` or `-o noexec` and plain flags (a syntax check) runs none of its
-script, so it passes. A command whose text
+script, so it passes. An option word or option value for a shell or runner made by a variable,
+a command substitution or a glob (`zsh $O -c ...`, `env $OPTS ...`, `sudo -u $U ...`) can
+expand to any options or to none, so every later word, that word included, is judged as the
+command. A syntax check whose script is one quoted last word (`bash -n "$W/x.sh"`) still
+passes; unquoted, the word may split, so it is judged. A script named only by a variable is
+not known. A command whose text
 cannot be parsed is blocked only when it names a guarded program. The policy's canary command is
 always blocked, which proves the hook is live.
 
@@ -195,7 +201,9 @@ override is the owner's: after the owner approves one command, run the printed
 `secret-guard ack <rule> <fingerprint> '<the owner's words>'` as its own command, then rerun the
 same command within the policy's window. The ack covers that one command once, and every ack and
 its use is appended to `host-override.log` beside the policy. The policy can turn the override
-off per rule. A call the secret rules block keeps their message and has no override.
+off per rule. Every host block is recorded in `host-acks.json` beside the policy for a day; a
+block with no override is recorded with `"override": false`, and an ack cannot use it. A call
+the secret rules block keeps their message and has no override.
 
 If the installed policy or the host module cannot be loaded, the hook runs in a degraded mode: it
 blocks the guarded program families, the search tools and keychain paths, names the broken file,
