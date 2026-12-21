@@ -72,6 +72,7 @@ class Word:
         self.subs = []           # [(kind, Seq)] kind: '$(' '`' '<(' '>('
         self.refs = []           # [(name, op)] op: '' plain, '#' length, '+' alternate, 'x' other
         self.quoted = False
+        self.splits = False      # an unquoted expansion or glob: may become several words or none
 
     def __repr__(self):
         return 'Word(%r)' % self.text
@@ -376,7 +377,10 @@ class Parser:
                 continue
             if c in '$`':
                 self.dollar(w)
+                w.splits = True
                 continue
+            if c in '*?[':
+                w.splits = True
             w.text += c
             self.i += 1
         return w

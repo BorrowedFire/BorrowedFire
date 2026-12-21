@@ -187,10 +187,12 @@ search pattern that only mentions a command passes. MCP tools that run shell tex
 machine (`mcp__terminal__run_in_terminal`) are judged as shell commands. They cannot see inside scripts, interpreters
 or AppleScript files; only scripts the policy names are judged by name, and a shell started
 with only `-n` or `-o noexec` and plain flags (a syntax check) runs none of its
-script, so it passes. An option word for a shell or runner made by a variable, a command
-substitution or a glob (`zsh $O -c ...`, `env $OPTS ...`) can expand to any options or to none,
-so every later word is judged as the command; a script named only by a variable is not
-known. A command whose text
+script, so it passes. An option word or option value for a shell or runner made by a variable,
+a command substitution or a glob (`zsh $O -c ...`, `env $OPTS ...`, `sudo -u $U ...`) can
+expand to any options or to none, so every later word, that word included, is judged as the
+command. A syntax check whose script is one quoted last word (`bash -n "$W/x.sh"`) still
+passes; unquoted, the word may split, so it is judged. A script named only by a variable is
+not known. A command whose text
 cannot be parsed is blocked only when it names a guarded program. The policy's canary command is
 always blocked, which proves the hook is live.
 

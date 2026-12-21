@@ -371,6 +371,21 @@ def dynamic(text):
     return any(c in text for c in '$\0*?[')
 
 
+class Splits(str):
+    """The text of a word with an unquoted expansion or glob, which the shell may split into
+    several words or drop."""
+
+
+def reads_stdin(cmd):
+    """The command has its standard input redirected, so a shell could read commands there."""
+    return any(r.op.startswith('<') for r in cmd.redirs)
+
+
+def plain_word(text):
+    """A word that could be a script path rather than shell text."""
+    return not re.search(r'[\s;&|<>()`]', text)
+
+
 def options_and_operands(args, values):
     """Split words into options and operands; options in `values` take the next word."""
     operands, i = [], 0
@@ -454,6 +469,7 @@ class Checker:
         self.home = home.rstrip('/') or '/'
         self.sg = sg
         self.found = []
+        self.judged = set()
         self.lock_void = False
         search = policy['search']
         self.roots = {normalize(r, self.home, None).lower() for r in search['blocked_roots']}
@@ -569,7 +585,8 @@ class Checker:
                 box = [box[0]]       # a background subshell: its cd does not persist
             words = words[1:]
         if words:
-            texts = [self.expand(w, box[0]) for w in words]
+            texts = [Splits(self.expand(w, box[0])) if getattr(w, 'splits', False) else
+                     self.expand(w, box[0]) for w in words]
             for word, text in zip(words, texts):
                 if not word.quoted and '**' in text:
                     self.check_root('a ** glob', text, box[0], None)
@@ -599,7 +616,15 @@ class Checker:
             if a.startswith('-') and a != '-':
                 cluster = cluster_value(a, values) if prog in CLUSTER_RUNNERS and \
                     not a.startswith('--') and a not in values else None
-                i += 2 if a in values or (cluster and not cluster[1]) else 1
+                takes = a in values or (cluster and not cluster[1])
+                value = args[i + 1] if takes and i + 1 < len(args) else \
+                    (cluster[1] if cluster else '')
+                if dynamic(value):
+                    # sudo -u $EMPTY root xcodebuild: the value may vanish and shift the words
+                    if prog in ('env', 'sudo'):
+                        self.lock_void = True
+                    return args[i:]
+                i += 2 if takes else 1
                 continue
             break
         if prog in ('timeout', 'gtimeout'):
@@ -607,6 +632,10 @@ class Checker:
         return args[i:] or None
 
     def program(self, args, cmd, box, lock, piped):
+        key = (tuple(args), id(cmd), box[0], bool(lock), piped)
+        if key in self.judged:
+            return           # nested runners and wrappers repeat the same starts
+        self.judged.add(key)
         prog = basename(args[0])
         if prog == self.policy['canary']:
             self.hit('canary', 'this is the host guard canary; the host rules are active')
@@ -616,12 +645,13 @@ class Checker:
             if rest:
                 chdir = runner_directory(prog, args[1:len(args) - len(rest)])
                 child_box = box if chdir is None else [self.norm(chdir, box[0])]
-                if dynamic(rest[0]):
+                if dynamic(rest[0]) or rest[0].startswith('-'):
                     # env $OPTS xcodebuild build: $OPTS may be options with values or nothing,
-                    # so any later word may start the command. $OPTS may hold env -C DIR.
+                    # so any later word may start the command, the dynamic word included
+                    # (sudo "$HOME/bin/xcodebuild"). $OPTS may hold env -C DIR.
                     if prog in RUNNER_CHDIR:
                         child_box = [UNKNOWN_CWD]
-                    for start in range(1, len(rest)):
+                    for start in range(len(rest)):
                         self.program(rest[start:], cmd, child_box, lock, piped)
                     return
                 self.program(rest, cmd, child_box, lock, piped)
@@ -639,16 +669,20 @@ class Checker:
                 child = args[args.index('--') + 1:]
                 if child:
                     self.program(child, cmd, box, lock, piped)
+            else:
+                # bf-secret $SEP xcodebuild build: $SEP may be the separator
+                first = next((k for k, a in enumerate(args) if dynamic(a)), None)
+                for start in range(first + 1, len(args)) if first is not None else ():
+                    self.program(args[start:], cmd, box, lock, piped)
             return
         if prog.startswith('with-'):
             if args[1:]:
                 self.program(args[1:], cmd, box, lock, piped)
             return
         if prog == 'script':
-            self.pty_script(args, cmd, box, lock, piped)
-            return
-        if prog in SHELLS or prog == 'eval':
-            self.shell(prog, args, cmd, box, lock)
+            self.pty_script(args, cmd, box, lock, piped)    # then its own arguments, below
+        elif prog in SHELLS or prog == 'eval':
+            self.shell(prog, args, cmd, box, lock, piped)
             return
         if prog == 'ssh':
             return           # the remote command runs on another machine
@@ -676,10 +710,9 @@ class Checker:
             self.program(args[start:], cmd, box, lock, piped)
         for k, a in enumerate(args[1:], 1):
             following = args[k + 1] if k + 1 < len(args) else None
-            if a == '--command':
-                value = following
-            elif a.startswith('--command='):
-                value = a.split('=', 1)[1]
+            name = a.split('=', 1)[0]
+            if len(name) > 2 and '--command'.startswith(name):     # getopt takes --comm
+                value = a.split('=', 1)[1] if '=' in a else following
             elif dynamic(a):
                 for word in args[k + 1:]:          # script -q $OPT 'xcodebuild build'
                     self.nested(word, box, lock)
@@ -706,7 +739,7 @@ class Checker:
             break
         return args[i:], False
 
-    def shell(self, prog, args, cmd, box, lock):
+    def shell(self, prog, args, cmd, box, lock, piped=False):
         if prog == 'eval':
             self.nested(' '.join(args[1:]), box, lock, same_shell=True)
             return
@@ -714,10 +747,16 @@ class Checker:
         while i < len(args):
             a = args[i]
             if dynamic(a):
+                if noexec and plain and i == len(args) - 1 and not isinstance(a, Splits) and \
+                        a[:1] not in ('-', '+') and not piped and not reads_stdin(cmd):
+                    # bash -n "$W/scripts/ci-local.sh": one last word and no input to read.
+                    # As the script it is only parsed; as an option there is nothing to run.
+                    return
                 # O=-c; zsh $O 'xcodebuild build': the word may be options or nothing, so any
                 # later word may be the script or the command string. Judge each as both.
                 for word in args[i:]:
-                    self.build_script(basename(word), lock)
+                    if plain_word(word):
+                        self.build_script(basename(word), lock)
                     self.nested(word, box, lock)
                 self.stdin_scripts(cmd, box, lock)
                 return
@@ -725,8 +764,11 @@ class Checker:
                 i += 1
                 break
             if a in ('--rcfile', '--init-file'):
-                i += 2
                 plain = False
+                if i + 1 < len(args) and dynamic(args[i + 1]):
+                    i += 1           # --rcfile $EMPTY: the next pass judges the word
+                    continue
+                i += 2
                 continue
             if a == '--command':
                 run_string = True
