@@ -306,6 +306,24 @@ MUST_PASS = [
     ('U2', bash('time -p FOO=1 git status')),
     ('U2', bash('time -p { git status; }')),
     ('U2', bash('FOO=1 time -p git status')),
+    # A shell given -n or -o noexec parses a script and runs none of it (2026-12-21).
+    ('N1', bash('bash -n scripts/ci-local.sh')),
+    ('N1', bash('sh -n scripts/ci-local.sh')),
+    ('N1', bash('zsh -n scripts/ci-local.sh')),
+    ('N1', bash('bash -nx scripts/ci-local.sh')),
+    ('N1', bash('bash -o noexec scripts/ci-local.sh')),
+    ('N1', bash('env bash -n scripts/ci-local.sh')),
+    ('N1', bash("bash -n -c 'xcodebuild build'")),
+    ('N1', bash('bash -n < scripts/ci-local.sh')),
+    ('N1', bash('bash -n scripts/ci-local.sh && echo syntax-ok; '
+                'diff <(git show origin/main:scripts/ci-local.sh | shellcheck -x -) '
+                '<(shellcheck -x scripts/ci-local.sh); '
+                'sed -n "${a},$((b+1))p" scripts/ci-local.sh > "$H/body.sh"')),
+    ('N1', bash('sed -n 1,40p scripts/ci-local.sh')),
+    ('N1', bash('shellcheck -S error scripts/ci-local.sh')),
+    # The two read-only commands that were blocked after the 2026-12-21 rollout.
+    ('N1', bash('python3 -I - <<\'EOF\'\np="scripts/ci-local.sh"; s=open(p).read()\nopen(p, "w").write(s.replace("old", "new", 1))\nEOF\nbash -n scripts/ci-local.sh && echo syntax-ok\ndiff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c)\na=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh')),
+    ('N1', bash('bash -n scripts/ci-local.sh && echo syntax-ok; diff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) && echo "no new shellcheck findings"; H=/tmp/scratch/cancel-v3; rm -rf $H; mkdir -p $H; a=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); b=$(grep -n \'^  return "\\$status"\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh; wc -l $H/body.sh')),
 ]
 
 EXTRA_BLOCK = [
@@ -343,6 +361,32 @@ EXTRA_BLOCK = [
     ('R5', 'keychain', bash('printf "protocol=https\\nhost=github.com\\n\\n" | git credential-osxkeychain get')),
     ('R5', 'keychain', bash('printf x | git credential fill')),
     ('R5', 'keychain', bash('security -i')),
+    # N1: -n stops at its own shell, and any option beyond a short safe list keeps the
+    # normal checks: zsh and ksh turn execution back on with exec, and -i may ignore -n.
+    ('N1', 'build', bash("zsh -n -o exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -n --exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -o noexec -o exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -n -oexec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -n -O +n -c 'xcodebuild build'")),
+    ('N1', 'build', bash('zsh -n -o exec scripts/ci-local.sh')),
+    ('N1', 'build', bash("ksh -n -o exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("ksh -n --noexec=false -c 'xcodebuild build'")),
+    ('N1', 'build', bash('fish -n scripts/ci-local.sh --interactive')),
+    ('N1', 'search', bash("zsh -n -o exec -c 'find / -name x'")),
+    ('N1', 'power', bash("zsh -n -o exec -c 'shutdown -h now'")),
+    ('N1', 'keychain', bash("zsh -n -o exec -c 'security find-generic-password -s x'")),
+    ('N1', 'build', bash('bash -n scripts/ci-local.sh; bash scripts/ci-local.sh')),
+    ('N1', 'build', bash('python3 -I - <<\'EOF\'\np="scripts/ci-local.sh"; s=open(p).read()\nopen(p, "w").write(s.replace("old", "new", 1))\nEOF\nbash -n scripts/ci-local.sh && echo syntax-ok\ndiff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c)\na=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh\nbash scripts/ci-local.sh')),
+    ('N1', 'build', bash("bash -n -c 'x' && xcodebuild build")),
+    ('N1', 'build', bash("bash -c 'set -n; xcodebuild build'")),
+    ('N1', 'build', bash('bash -x scripts/ci-local.sh')),
+    ('N1', 'build', bash('sh scripts/ci-local.sh')),
+    ('N1', 'build', bash('bash -n +n scripts/ci-local.sh')),
+    ('N1', 'build', bash('bash -o noexec +o noexec scripts/ci-local.sh')),
+    ('N1', 'build', bash("bash -ni <<'EOF'\nxcodebuild build\nEOF")),
+    ('N1', 'build', bash('zsh -n --interactive scripts/ci-local.sh')),
+    ('N1', 'build', bash('bash -n "$(xcodebuild -scheme A build)"')),
+    ('N1', 'keychain', bash('bash -n < /Users/$USER/Library/Keychains/login.keychain-db')),
     # Third owner extension (batch 6).
     ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
     ('U3', 'power', bash('time -p ! reboot')),
