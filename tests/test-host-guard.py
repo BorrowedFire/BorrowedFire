@@ -306,6 +306,21 @@ MUST_PASS = [
     ('U2', bash('time -p FOO=1 git status')),
     ('U2', bash('time -p { git status; }')),
     ('U2', bash('FOO=1 time -p git status')),
+    # A shell given -n or -o noexec parses a script and runs none of it (2026-12-21).
+    ('N1', bash('bash -n scripts/ci-local.sh')),
+    ('N1', bash('sh -n scripts/ci-local.sh')),
+    ('N1', bash('zsh -n scripts/ci-local.sh')),
+    ('N1', bash('bash -nx scripts/ci-local.sh')),
+    ('N1', bash('bash -o noexec scripts/ci-local.sh')),
+    ('N1', bash('env bash -n scripts/ci-local.sh')),
+    ('N1', bash("bash -n -c 'xcodebuild build'")),
+    ('N1', bash('bash -n < scripts/ci-local.sh')),
+    ('N1', bash('bash -n scripts/ci-local.sh && echo syntax-ok; '
+                'diff <(git show origin/main:scripts/ci-local.sh | shellcheck -x -) '
+                '<(shellcheck -x scripts/ci-local.sh); '
+                'sed -n "${a},$((b+1))p" scripts/ci-local.sh > "$H/body.sh"')),
+    ('N1', bash('sed -n 1,40p scripts/ci-local.sh')),
+    ('N1', bash('shellcheck -S error scripts/ci-local.sh')),
 ]
 
 EXTRA_BLOCK = [
@@ -343,6 +358,18 @@ EXTRA_BLOCK = [
     ('R5', 'keychain', bash('printf "protocol=https\\nhost=github.com\\n\\n" | git credential-osxkeychain get')),
     ('R5', 'keychain', bash('printf x | git credential fill')),
     ('R5', 'keychain', bash('security -i')),
+    # N1: -n stops at its own shell, can be undone, and is ignored by an interactive shell.
+    ('N1', 'build', bash('bash -n scripts/ci-local.sh; bash scripts/ci-local.sh')),
+    ('N1', 'build', bash("bash -n -c 'x' && xcodebuild build")),
+    ('N1', 'build', bash("bash -c 'set -n; xcodebuild build'")),
+    ('N1', 'build', bash('bash -x scripts/ci-local.sh')),
+    ('N1', 'build', bash('sh scripts/ci-local.sh')),
+    ('N1', 'build', bash('bash -n +n scripts/ci-local.sh')),
+    ('N1', 'build', bash('bash -o noexec +o noexec scripts/ci-local.sh')),
+    ('N1', 'build', bash("bash -ni <<'EOF'\nxcodebuild build\nEOF")),
+    ('N1', 'build', bash('zsh -n --interactive scripts/ci-local.sh')),
+    ('N1', 'build', bash('bash -n "$(xcodebuild -scheme A build)"')),
+    ('N1', 'keychain', bash('bash -n < /Users/$USER/Library/Keychains/login.keychain-db')),
     # Third owner extension (batch 6).
     ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
     ('U3', 'power', bash('time -p ! reboot')),

@@ -184,7 +184,9 @@ Four rule families, each switched on in the policy:
 Like the secret rules, these judge parsed commands, so a commit message, heredoc body, `echo` or
 search pattern that only mentions a command passes. MCP tools that run shell text on this
 machine (`mcp__terminal__run_in_terminal`) are judged as shell commands. They cannot see inside scripts, interpreters
-or AppleScript files; only scripts the policy names are judged by name. A command whose text
+or AppleScript files; only scripts the policy names are judged by name, and a shell started
+with `-n` or `-o noexec` (a syntax check, unless the shell is interactive) runs none of its
+script, so it passes. A command whose text
 cannot be parsed is blocked only when it names a guarded program. The policy's canary command is
 always blocked, which proves the hook is live.
 

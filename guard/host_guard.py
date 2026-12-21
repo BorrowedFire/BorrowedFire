@@ -660,7 +660,7 @@ class Checker:
         if prog == 'eval':
             self.nested(' '.join(args[1:]), box, lock, same_shell=True)
             return
-        i, run_string, from_stdin = 1, False, False
+        i, run_string, from_stdin, noexec, interactive = 1, False, False, False, False
         while i < len(args):
             a = args[i]
             if a == '--':
@@ -674,19 +674,33 @@ class Checker:
                 i += 1
                 continue
             if a.startswith('--'):
+                if a.lower().replace('_', '').replace('-', '') == 'interactive':
+                    interactive = True
                 i += 1
                 continue
             if len(a) > 1 and a[0] in '-+':
                 i += 1
                 for ch in a[1:]:
-                    if ch == 'c':
+                    if ch == 'i':
+                        interactive = True
+                    elif ch == 'c':
                         run_string = True
                     elif ch == 's':
                         from_stdin = True
+                    elif ch == 'n':
+                        noexec = a[0] == '-'
                     elif ch in 'oO' and i < len(args):
+                        option = args[i].lower().replace('_', '')
+                        if ch == 'o' and option == 'noexec':
+                            noexec = a[0] == '-'
+                        elif ch == 'o' and option == 'interactive':
+                            interactive = True
                         i += 1
                 continue
             break
+        if noexec and not interactive:
+            return           # -n and -o noexec parse the script and run none of it;
+                             # an interactive shell ignores them, so -i keeps the checks
         if run_string:
             if i < len(args):
                 self.nested(args[i], box, lock)
@@ -1164,7 +1178,7 @@ def fingerprint(tool, data, command, cwd=None):
 def summary(tool, data, command):
     text = command if command is not None else '%s %s' % (
         tool, json.dumps(data, sort_keys=True, default=str))
-    return text if len(text) <= 500 else text[:497] + '...'
+    return text if len(text) <= 4000 else text[:3997] + '...'
 
 
 def remember_block(policy_path, rule, print_, what, now):
