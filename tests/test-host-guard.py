@@ -335,6 +335,8 @@ MUST_PASS = [
     ('G4', bash('bash -n "$W/scripts/ci-local.sh"')),
     ('G4', bash('bash -n "$PWD/scripts/ci-local.sh" && echo syntax-ok')),
     ('G4', bash('script ' * 40 + 'git status')),
+    ('G6', bash('bash -c "git diff $REF -- scripts/ci-local.sh"')),
+    ('G6', bash("bash -c 'echo $HOME/scripts/ci-local.sh'")),
     ('G2', bash('script -q /dev/null git log -1')),
     ('G2', bash("script -q -c 'npm test' /dev/null")),
     ('G2', bash('script -p session.log')),
@@ -467,6 +469,10 @@ EXTRA_BLOCK = [
     ('G5', 'power', bash('script -q /dev/null bash -c bash; bash -c "bash <<< \'sudo shutdown -h now\'"')),
     ('G5', 'build', bash('bash -c "$S" bash "bash <<< \'xcodebuild build\'"')),
     ('G5', 'search', bash('sh -c "$S" sh "sh <<< \'find / -name x\'"')),
+    # G6 (extension): the word after -c is shell text, and the words after it still count.
+    ('G6', 'build', bash('bash -c "$W/scripts/ci-local.sh"')),
+    ('G6', 'build', bash('bash -c $O "$W/scripts/ci-local.sh"')),
+    ('G6', 'build', bash('bash -c "cd $W && ./scripts/ci-local.sh"')),
     # Third owner extension (batch 6).
     ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
     ('U3', 'power', bash('time -p ! reboot')),

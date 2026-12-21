@@ -760,8 +760,10 @@ class Checker:
                     return
                 # O=-c; zsh $O 'xcodebuild build': the word may be options or nothing, so any
                 # later word may be the script or the command string. Judge each as both.
-                for word in args[i:]:
-                    if plain_word(word):
+                for k, word in enumerate(args[i:], i):
+                    # After an explicit -c the next word is the command string (or, if it
+                    # expands to options, not a script either): judge it only as shell text.
+                    if plain_word(word) and not (run_string and k == i):
                         self.build_script(basename(word), lock)
                     self.nested(word, box, lock)
                 self.stdin_scripts(cmd, box, lock)
