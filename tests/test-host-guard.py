@@ -321,6 +321,9 @@ MUST_PASS = [
                 'sed -n "${a},$((b+1))p" scripts/ci-local.sh > "$H/body.sh"')),
     ('N1', bash('sed -n 1,40p scripts/ci-local.sh')),
     ('N1', bash('shellcheck -S error scripts/ci-local.sh')),
+    # The two read-only commands that were blocked after the 2026-12-21 rollout.
+    ('N1', bash('python3 -I - <<\'EOF\'\np="scripts/ci-local.sh"; s=open(p).read()\nopen(p, "w").write(s.replace("old", "new", 1))\nEOF\nbash -n scripts/ci-local.sh && echo syntax-ok\ndiff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c)\na=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh')),
+    ('N1', bash('bash -n scripts/ci-local.sh && echo syntax-ok; diff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) && echo "no new shellcheck findings"; H=/tmp/scratch/cancel-v3; rm -rf $H; mkdir -p $H; a=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); b=$(grep -n \'^  return "\\$status"\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh; wc -l $H/body.sh')),
 ]
 
 EXTRA_BLOCK = [
@@ -373,6 +376,7 @@ EXTRA_BLOCK = [
     ('N1', 'power', bash("zsh -n -o exec -c 'shutdown -h now'")),
     ('N1', 'keychain', bash("zsh -n -o exec -c 'security find-generic-password -s x'")),
     ('N1', 'build', bash('bash -n scripts/ci-local.sh; bash scripts/ci-local.sh')),
+    ('N1', 'build', bash('python3 -I - <<\'EOF\'\np="scripts/ci-local.sh"; s=open(p).read()\nopen(p, "w").write(s.replace("old", "new", 1))\nEOF\nbash -n scripts/ci-local.sh && echo syntax-ok\ndiff <(git show origin/main:scripts/ci-local.sh | shellcheck -x - 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c) <(shellcheck -x scripts/ci-local.sh 2>&1 | grep -oE "SC[0-9]+" | sort | uniq -c)\na=$(grep -n \'^xcodebuild_pid=""\' scripts/ci-local.sh | cut -d: -f1); sed -n "${a},$((b+1))p" scripts/ci-local.sh > $H/body.sh\nbash scripts/ci-local.sh')),
     ('N1', 'build', bash("bash -n -c 'x' && xcodebuild build")),
     ('N1', 'build', bash("bash -c 'set -n; xcodebuild build'")),
     ('N1', 'build', bash('bash -x scripts/ci-local.sh')),
