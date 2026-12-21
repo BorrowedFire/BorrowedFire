@@ -457,6 +457,16 @@ EXTRA_BLOCK = [
     ('G4', 'build', bash("bash -n \"$X\" <<'EOF'\nxcodebuild build\nEOF")),
     ('G4', 'build', bash('script ' * 40 + 'xcodebuild build')),
     ('G4', 'build', bash('env $X ' * 40 + 'xcodebuild build')),
+    # G5 (review batch 2): repeated nested parses, a speculative cd, a quoted path with spaces.
+    ('G5', 'search', bash('cd /tmp; ' + "eval 'cd /'; cd /tmp; " * 49 + "eval 'cd /'; find . -name x")),
+    ('G5', 'search', bash('script -q -c cd /dev/null; find . -name x', cwd='/')),
+    ('G5', 'search', bash('env $X cd /dev/null; find . -name x', cwd='/')),
+    ('G5', 'build', bash('bash "$HOME/My Scripts/ci-local.sh"')),
+    ('G5', 'build', bash('bash "$W/My Scripts/ci-local.sh" --flag')),
+    ('G5', 'build', bash('script -q /dev/null bash -c bash; bash -c "bash <<< \'xcodebuild build\'"')),
+    ('G5', 'power', bash('script -q /dev/null bash -c bash; bash -c "bash <<< \'sudo shutdown -h now\'"')),
+    ('G5', 'build', bash('bash -c "$S" bash "bash <<< \'xcodebuild build\'"')),
+    ('G5', 'search', bash('sh -c "$S" sh "sh <<< \'find / -name x\'"')),
     # Third owner extension (batch 6).
     ('U2', 'search', bash('env -C"/tmp/a\nb/../../.." find . -name x')),
     ('U3', 'power', bash('time -p ! reboot')),

@@ -382,8 +382,8 @@ def reads_stdin(cmd):
 
 
 def plain_word(text):
-    """A word that could be a script path rather than shell text."""
-    return not re.search(r'[\s;&|<>()`]', text)
+    """A word that could be a script path rather than shell text (a path may hold spaces)."""
+    return not re.search(r'[\n;&|<>()`]', text)
 
 
 def options_and_operands(args, values):
@@ -631,11 +631,17 @@ class Checker:
             i += 1           # the duration
         return args[i:] or None
 
-    def program(self, args, cmd, box, lock, piped):
-        key = (tuple(args), id(cmd), box[0], bool(lock), piped)
+    def speculate(self, args, cmd, cwd, lock, piped):
+        """Judge words that may start a command, when only the shell knows where the command
+        starts. A child process cannot change this shell's directory, so each start gets its
+        own. Starts already judged are skipped, so nested runners stay linear."""
+        key = (tuple(args), cmd, cwd, bool(lock), piped)    # keeps cmd alive: no id reuse
         if key in self.judged:
-            return           # nested runners and wrappers repeat the same starts
+            return
         self.judged.add(key)
+        self.program(args, cmd, [cwd], lock, piped)
+
+    def program(self, args, cmd, box, lock, piped):
         prog = basename(args[0])
         if prog == self.policy['canary']:
             self.hit('canary', 'this is the host guard canary; the host rules are active')
@@ -652,7 +658,7 @@ class Checker:
                     if prog in RUNNER_CHDIR:
                         child_box = [UNKNOWN_CWD]
                     for start in range(len(rest)):
-                        self.program(rest[start:], cmd, child_box, lock, piped)
+                        self.speculate(rest[start:], cmd, child_box[0], lock, piped)
                     return
                 self.program(rest, cmd, child_box, lock, piped)
             return
@@ -673,7 +679,7 @@ class Checker:
                 # bf-secret $SEP xcodebuild build: $SEP may be the separator
                 first = next((k for k, a in enumerate(args) if dynamic(a)), None)
                 for start in range(first + 1, len(args)) if first is not None else ():
-                    self.program(args[start:], cmd, box, lock, piped)
+                    self.speculate(args[start:], cmd, box[0], lock, piped)
             return
         if prog.startswith('with-'):
             if args[1:]:
@@ -707,7 +713,7 @@ class Checker:
         and their values cannot be told apart from the command without the platform, so every
         later start is judged as a command, and every -c value as shell text."""
         for start in range(1, len(args)):
-            self.program(args[start:], cmd, box, lock, piped)
+            self.speculate(args[start:], cmd, box[0], lock, piped)
         for k, a in enumerate(args[1:], 1):
             following = args[k + 1] if k + 1 < len(args) else None
             name = a.split('=', 1)[0]
