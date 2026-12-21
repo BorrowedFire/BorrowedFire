@@ -358,7 +358,20 @@ EXTRA_BLOCK = [
     ('R5', 'keychain', bash('printf "protocol=https\\nhost=github.com\\n\\n" | git credential-osxkeychain get')),
     ('R5', 'keychain', bash('printf x | git credential fill')),
     ('R5', 'keychain', bash('security -i')),
-    # N1: -n stops at its own shell, can be undone, and is ignored by an interactive shell.
+    # N1: -n stops at its own shell, and any option beyond a short safe list keeps the
+    # normal checks: zsh and ksh turn execution back on with exec, and -i may ignore -n.
+    ('N1', 'build', bash("zsh -n -o exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -n --exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -o noexec -o exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -n -oexec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("zsh -n -O +n -c 'xcodebuild build'")),
+    ('N1', 'build', bash('zsh -n -o exec scripts/ci-local.sh')),
+    ('N1', 'build', bash("ksh -n -o exec -c 'xcodebuild build'")),
+    ('N1', 'build', bash("ksh -n --noexec=false -c 'xcodebuild build'")),
+    ('N1', 'build', bash('fish -n scripts/ci-local.sh --interactive')),
+    ('N1', 'search', bash("zsh -n -o exec -c 'find / -name x'")),
+    ('N1', 'power', bash("zsh -n -o exec -c 'shutdown -h now'")),
+    ('N1', 'keychain', bash("zsh -n -o exec -c 'security find-generic-password -s x'")),
     ('N1', 'build', bash('bash -n scripts/ci-local.sh; bash scripts/ci-local.sh')),
     ('N1', 'build', bash("bash -n -c 'x' && xcodebuild build")),
     ('N1', 'build', bash("bash -c 'set -n; xcodebuild build'")),

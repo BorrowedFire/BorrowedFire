@@ -224,6 +224,10 @@ ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\+?=')
 LOCK_TEST_VARIABLES = {'MBL_ROOT', 'MBL_SKIP_FOREIGN'}
 ARG_PRINTERS = {'echo', 'printf', 'print', 'say'}
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh'}
+# Flags that leave a -n (noexec) shell running nothing. Any other option (+ forms, long
+# options, -o NAME other than noexec, -i, -O) may turn execution back on or make the shell
+# interactive, which ignores -n, so the normal checks apply: zsh -n -o exec runs commands.
+NOEXEC_SAFE_FLAGS = set('nxveucs')
 
 # Runners that start the rest of their words as a command, and their options that take a value.
 WRAPPER_VALUES = {
@@ -660,7 +664,7 @@ class Checker:
         if prog == 'eval':
             self.nested(' '.join(args[1:]), box, lock, same_shell=True)
             return
-        i, run_string, from_stdin, noexec, interactive = 1, False, False, False, False
+        i, run_string, from_stdin, noexec, plain = 1, False, False, False, True
         while i < len(args):
             a = args[i]
             if a == '--':
@@ -668,39 +672,44 @@ class Checker:
                 break
             if a in ('--rcfile', '--init-file'):
                 i += 2
+                plain = False
                 continue
             if a == '--command':
                 run_string = True
                 i += 1
                 continue
             if a.startswith('--'):
-                if a.lower().replace('_', '').replace('-', '') == 'interactive':
-                    interactive = True
                 i += 1
+                plain = False
                 continue
             if len(a) > 1 and a[0] in '-+':
                 i += 1
-                for ch in a[1:]:
-                    if ch == 'i':
-                        interactive = True
-                    elif ch == 'c':
+                if a[0] == '+':
+                    plain = False
+                for k, ch in enumerate(a[1:], 1):
+                    if ch == 'c':
                         run_string = True
                     elif ch == 's':
                         from_stdin = True
                     elif ch == 'n':
-                        noexec = a[0] == '-'
+                        noexec = True
+                    elif ch in 'oO' and k < len(a) - 1:
+                        plain = False        # an attached option name, as in zsh -oexec
+                        break
                     elif ch in 'oO' and i < len(args):
-                        option = args[i].lower().replace('_', '')
-                        if ch == 'o' and option == 'noexec':
-                            noexec = a[0] == '-'
-                        elif ch == 'o' and option == 'interactive':
-                            interactive = True
+                        if ch == 'o' and args[i].lower().replace('_', '') == 'noexec':
+                            noexec = True
+                        else:
+                            plain = False
                         i += 1
+                    elif ch not in NOEXEC_SAFE_FLAGS:
+                        plain = False
                 continue
             break
-        if noexec and not interactive:
-            return           # -n and -o noexec parse the script and run none of it;
-                             # an interactive shell ignores them, so -i keeps the checks
+        if any(rest[:1] in ('-', '+') for rest in args[i:]):
+            plain = False        # fish reads options after the script name
+        if noexec and plain:
+            return           # -n and -o noexec parse the script and run none of it
         if run_string:
             if i < len(args):
                 self.nested(args[i], box, lock)
