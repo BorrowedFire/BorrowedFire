@@ -19,19 +19,21 @@ in the system — it is **owner-gated by default**.
   credentials, or the repo's release workflow logs. If none is available, **ask the owner for the current store state**
   (version/build, processing/submission status) before proceeding — never infer it from the repo.
 - **Owner gate:** *submitting* for public store review (or promoting a track/rollout) requires
-  explicit owner approval in the session that submits, given directly or relayed by the owner's
-  orchestrator. Approval from an earlier session does not carry over. A standing approval may
-  cover internal TestFlight uploads. Execute only the release stages the request authorizes. A
-  version or build bump does not authorize a binary upload, tag publication, GitHub Release, or
-  store submission.
-- Carry prior grants forward for every stage except public submission and rollout promotion.
-  Complete all authorized preparation before asking at a remaining gate. The sequence below is
-  conditional on the selected stages, not permission for every stage.
-- Build store and TestFlight uploads with the stable Xcode, never a beta.
+  explicit owner approval in the session that submits, given directly or through a relay the
+  host's instructions verify. Approval from an earlier session does not carry over. External
+  TestFlight testing needs the same approval unless a current standing owner approval names it. A
+  standing approval may cover internal TestFlight uploads. Execute only the release stages the
+  request authorizes. A version or build bump does not authorize a binary upload, tag publication,
+  GitHub Release, or store submission.
+- Carry prior grants forward for every stage except public submission, external TestFlight without
+  a named standing approval, and rollout promotion. Complete all authorized preparation before
+  asking at a remaining gate. The sequence below is conditional on the selected stages, not
+  permission for every stage.
+- Build App Store and TestFlight uploads with the stable Xcode, never a beta.
 - **Release notes:** a separate reviewer runs the copy review (`signal`) on the exact final
   TestFlight or store notes before the owner sees them or they upload. Any edit needs a new review.
-  Provide translated notes for every language the store listing has; never leave one empty or in
-  English by default.
+  Translate the notes into every language the store listing has. Never leave a language empty or
+  filled with untranslated text.
 - Never reuse a live or closed store version/build.
 - Keep metadata consistent across the release surfaces included in the authorized stages.
 - Create tags only after the commit that contains the exact version/build metadata is pushed.
@@ -63,9 +65,10 @@ in the system — it is **owner-gated by default**.
    - iOS: `ios/v<version>-build<build>`
    - Android: `android/v<versionName>-build<versionCode>`
 8. When GitHub Release publication is authorized, create/update it with version, build/code, platform, track, commit,
-   artifact/workflow links, and store status. (Release notes: `changelog` for the facts, then the
-   copy review above.)
-9. When upload or submission is authorized:
+   artifact/workflow links, and store status. (Release notes: `changelog` for the facts; text
+   that also ships as store or TestFlight notes gets the copy review above.)
+9. When upload or submission is authorized, first confirm that the exact final notes passed the
+   copy review in every listing language. Then:
    - iOS: upload, attach the build, and submit with `asc`, through the host's unattended wrapper
      when one exists, even when the repo also has a fastlane lane or release workflow.
    - Android: use the repo-native path.

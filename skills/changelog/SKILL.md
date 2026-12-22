@@ -15,8 +15,9 @@ actually merged — never write a note for something that didn't land.
   fills in the why.
 - **Audience decides the words:**
   - *Store release notes* (App Store "What's New" / Play notes): user-visible changes only, plain
-    language, no internal refactors, within store length limits. If the tone should sell, hand the
-    draft to `signal` — facts here, persuasion there.
+    language, no internal refactors, within store length limits. Store and
+    TestFlight notes always go through the `store-release` copy review before the owner sees them
+    or they upload — facts here, wording there.
   - *GitHub Release body*: complete but grouped — Features / Fixes / Internal; full clickable PR
     URLs.
   - *CHANGELOG.md*: follow the file's existing convention (Keep-a-Changelog, plain sections,
@@ -35,7 +36,7 @@ actually merged — never write a note for something that didn't land.
 2. Collect merged PRs/commits in range; classify (feature / fix / internal / breaking); drop
    internal noise for user-facing outputs.
 3. Draft each requested output per audience rules; keep every claim traceable to a PR/commit.
-4. Hand promotional variants to `signal` when asked.
+4. Hand store and TestFlight notes to `signal` every time, and other variants when asked.
 5. Deliver paste-ready text (with character counts for store surfaces), plus the traceability
    list (change → PR URL) so the owner can spot-check.
 

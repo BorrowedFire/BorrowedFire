@@ -104,5 +104,5 @@ Variants:
 
 ## Related
 
-`changelog` (factual release notes; signal handles their promotional siblings) · `store-release`
+`changelog` (the facts for release notes; signal reviews store and TestFlight wording) · `store-release`
 (store listing copy is routed here).
