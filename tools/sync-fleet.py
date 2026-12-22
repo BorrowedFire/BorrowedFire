@@ -20,6 +20,15 @@ import uuid
 class Blocked(Exception):
     pass
 
+def group_alive(pgid):
+    """Say whether a process group still has a live member. Unknown counts as alive."""
+    try:
+        listing = subprocess.check_output(['ps', '-A', '-o', 'pgid=,stat='], stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return True
+    return any(group == str(pgid) and not state.startswith('Z')
+               for group, state in (line.split() for line in listing.splitlines()))
+
 def run(args, cwd=None, timeout=180):
     env = dict(os.environ, GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10')
     def interrupted(signum, frame):
@@ -42,7 +51,16 @@ def run(args, cwd=None, timeout=180):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                proc.communicate()
+                except PermissionError:
+                    # macOS can answer EPERM, not ESRCH, for a group that has just finished. It
+                    # answers the same for a live member this user may not signal.
+                    if group_alive(proc.pid):
+                        raise
+                # Reap the command only. Reading its pipes to the end could wait forever on a
+                # helper that left the group and kept them open.
+                proc.wait()
+                proc.stdout.close()
+                proc.stderr.close()
         finally:
             signal.signal(signal.SIGINT, previous_int)
             signal.signal(signal.SIGTERM, previous_term)

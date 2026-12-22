@@ -1332,6 +1332,35 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(hook.read_text(), '# owner edit\n')
 
 class CommandTests(unittest.TestCase):
+    def test_finished_group_that_refuses_signals_is_not_an_error(self):
+        # Under load, macOS sometimes answers EPERM for the group of a command that just ended.
+        with patch.object(sync.os, 'killpg', side_effect=PermissionError):
+            self.assertEqual(sync.run(['echo', 'done']), 'done')
+
+    def test_live_group_that_refuses_signals_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid = Path(directory) / 'pid'
+            try:
+                with patch.object(sync.os, 'killpg', side_effect=PermissionError):
+                    with self.assertRaises(PermissionError):
+                        sync.run(['sh', '-c', 'echo $$ > "$0"; exec sleep 60', str(pid)], timeout=2)
+            finally:
+                os.kill(int(pid.read_text()), signal.SIGKILL)
+
+    def test_timeout_does_not_wait_for_a_helper_that_left_the_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid = Path(directory) / 'pid'
+            leader = ('import subprocess,sys; from pathlib import Path; '
+                      'p=subprocess.Popen(["sleep","60"],start_new_session=True); '
+                      'Path(' + repr(str(pid)) + ').write_text(str(p.pid))')
+            started = time.monotonic()
+            try:
+                with self.assertRaisesRegex(sync.Blocked, 'timed out'):
+                    sync.run([sys.executable, '-c', leader], timeout=2)
+                self.assertLess(time.monotonic() - started, 30)
+            finally:
+                os.kill(int(pid.read_text()), signal.SIGKILL)
+
     def test_interruptions_stop_descendant_writes(self):
         # A detached child group used to survive updater SIGTERM or KeyboardInterrupt.
         for signum in (signal.SIGTERM, signal.SIGINT):
