@@ -83,26 +83,35 @@ def candidate_preserved(original, current, committed=False):
                and current[path].get('mode', 0) & 0o111 == 0 for path in added)
 
 
+def signal_group(pgid, signum):
+    """Signal a process group. Return False once it has no live member."""
+    try:
+        os.killpg(pgid, signum)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers EPERM, not ESRCH, while the only members left are zombies, such as a
+        # leader that just exited and is not reaped yet. It answers the same for a live member
+        # this user may not signal, so check which one it is and never hide a survivor.
+        members = [line.split() for line in subprocess.check_output(
+            ['ps', '-A', '-o', 'pgid=,stat='], text=True).splitlines()]
+        if any(group == str(pgid) and not state.startswith('Z') for group, state in members):
+            raise
+        return False
+    return True
+
+
 def terminate_group(proc, grace=5):
     """Reap the leader and terminate surviving group members before returning."""
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        proc.wait()
-        return
     deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
+    alive = signal_group(proc.pid, signal.SIGTERM)
+    while alive and time.monotonic() < deadline:
         proc.poll()
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
-            proc.wait()
-            return
-        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        alive = signal_group(proc.pid, 0)
+        if alive:
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    if alive:
+        signal_group(proc.pid, signal.SIGKILL)
     proc.wait()
 
 

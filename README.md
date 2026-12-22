@@ -294,9 +294,19 @@ After a current install, the check also runs [`tools/ci-lint.py`](tools/ci-lint.
 its result under `ci_lint`. The linter reads the committed default-branch workflows of each
 private repository under `~/Developer/BorrowedFire` (`Apps/*`, `Website/*`, `BorrowedFire`;
 override with `ci_lint_root` in the updater config). It flags pull-request workflows without the
-PR-only cancelling `concurrency` block and jobs whose `runs-on` is not `[self-hosted, studio]`.
-Public repositories are exempt. It is advisory: findings and errors never block or fail the
-update. Run it directly with `python3 tools/ci-lint.py` (add `--json` for the full report); it
+PR-only cancelling `concurrency` block and jobs whose `runs-on` is neither `[self-hosted, bf-ci]`
+nor `[self-hosted, studio]`. A job must run on `[self-hosted, studio]` when its own text, or the
+workflow-level `env` or `defaults`, contains `bf-secret`, an `op://` reference or a `${{ }}`
+expression that reads any `secrets` value except `GITHUB_TOKEN` and `GOOGLE_SERVICES_JSON`.
+
+For reusable workflows, it flags calls to another owner, calls that pass credentials to another
+repository, and calls that pass a different secret under one of those two exempt names. Workflows in
+the same repository are checked on their own. The linter reads workflow files only, so it can't see
+a credential that a script, an action or the runner itself supplies.
+
+Public repositories are exempt. It never fetches; when a local default branch differs from
+GitHub, it lists that repository under `stale` so old results are visible. It is advisory:
+findings and errors never block or fail the update. Run it directly with `python3 tools/ci-lint.py` (add `--json` for the full report); it
 exits 0 when clean, 1 with findings, and 2 when only errors occurred.
 
 Prometheus updates use fast-forward only. Dirty, busy, divergent, or unpushed memory checkouts
