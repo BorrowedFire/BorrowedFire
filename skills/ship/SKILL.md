@@ -55,7 +55,8 @@ protection or repeatedly ask the owner to enable Actions.
 7. If deployment is authorized, verify the intended commit and target immediately before
    deploying from the canonical source, usually updated default branch. Fetch first, and deploy or
    publish only from source that contains everything live now. An authorized `rollback` is the
-   exception: it may omit the change being undone, and nothing else that is live without naming it.
+   exception: it may omit the change being undone, and nothing else that is live unless the
+   approval names it.
 8. Verify production with real evidence: live route, SQL/RPC, logs, workflow, store status, or
    function response.
 9. **If verification fails:** stop — do not stack further deploys on a broken state. Report what

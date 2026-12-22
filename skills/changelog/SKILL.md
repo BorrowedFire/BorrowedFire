@@ -42,5 +42,4 @@ actually merged — never write a note for something that didn't land.
 
 ## Related
 
-`store-release` (invokes this for step 8) · `ship` (release closeout) · `signal` (promotional
-tone) · `remember` (notable releases can be logged to the project page).
+`store-release` (invokes this for step 8) · `ship` (release closeout) · `signal` (store and TestFlight wording) · `remember` (notable releases can be logged to the project page).

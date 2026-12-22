@@ -72,7 +72,8 @@ in the system — it is **owner-gated by default**.
    - iOS: upload, attach the build, and submit with `asc`, through the host's unattended wrapper
      when one exists, even when the repo also has a fastlane lane or release workflow.
    - Android: use the repo-native path.
-   Satisfy the **owner gate** before store submission or rollout promotion. Inspect a workflow's
+   Satisfy the **owner gate** before store submission, external TestFlight
+   or rollout promotion. Inspect a workflow's
    effects before triggering it.
 10. Verify the processing, submission, or live state for the stages that ran (iOS: with `asc`).
 11. Report the stages completed and their evidence. Update `docs/releases/` when the requested
