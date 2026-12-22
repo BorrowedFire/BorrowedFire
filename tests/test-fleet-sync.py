@@ -1344,7 +1344,10 @@ class CommandTests(unittest.TestCase):
                 leader = ('import subprocess,sys; '
                           'subprocess.Popen([sys.executable,"-c",' + repr(child) + ']); '
                           'import time; time.sleep(20)')
-                wrapper = ('import importlib.util,sys; '
+                # A background job starts with SIGINT ignored, and children inherit that. Restore the
+                # interactive handler, or the interrupt this test sends never arrives.
+                wrapper = ('import importlib.util,signal,sys; '
+                           'signal.signal(signal.SIGINT, signal.default_int_handler); '
                            's=importlib.util.spec_from_file_location("sync",' + repr(str(Path(sync.__file__))) + '); '
                            'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
                            'm.run([sys.executable,"-c",' + repr(leader) + '])')

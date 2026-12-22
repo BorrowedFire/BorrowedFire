@@ -367,6 +367,29 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(status, "timeout")
             self.assertIn("partial evidence", (root / "events.jsonl").read_text())
 
+    def test_exited_leader_is_reaped_without_a_permission_error(self):
+        # macOS refuses to signal a group whose only member is an unreaped zombie.
+        proc = subprocess.Popen(['true'], start_new_session=True)
+        deadline = time.monotonic() + 10
+        state = ''
+        while not state.startswith('Z') and time.monotonic() < deadline:
+            time.sleep(.02)
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(proc.pid)],
+                                   capture_output=True, text=True).stdout.strip()
+        self.assertTrue(state.startswith('Z'), state)
+        guards.terminate_group(proc)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_live_member_that_refuses_signals_is_never_reported_as_gone(self):
+        proc = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        try:
+            with mock.patch.object(guards.os, 'killpg', side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    guards.terminate_group(proc)
+        finally:
+            proc.kill()
+            proc.wait()
+
     def test_clean_scanned_candidate_can_publish(self):
         scan = {"action": "scan", "head": "clean", "worktree_sha256": "tree", "config":"fixture config", "credential_findings": []}
         publish = {**scan, "action": "publish"}
