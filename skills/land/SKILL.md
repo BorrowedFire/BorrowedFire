@@ -193,6 +193,8 @@ findings from all reviewers, verify them, and record their disposition before ed
   with its trigger; do not expand this task or seek another review to address it. A review is
   complete for this task under step 6 when no applicable blockers remain; unrelated suggestions
   do not create blockers. Preserve the actual verdict and disposition in the ledger.
+- **Outdated anchor:** skip a comment that points at lines the change no longer has, after checking
+  that the problem it names is gone from the current code.
 - **False or stale:** preserve correct code and record an evidence-backed refutation. If a
   required gate still lacks a completed current-candidate review or requires reviewer action,
   another review request consumes a batch.
