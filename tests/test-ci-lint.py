@@ -117,6 +117,58 @@ class CheckTests(unittest.TestCase):
                 self.assertTrue(problems[0].startswith('job build runs-on'))
                 self.assertIn('uses credentials (secrets.DEPLOY_TOKEN)', problems[0])
 
+    def test_quoting_never_hides_a_credential(self):
+        build = COMPLIANT.replace('[self-hosted, studio]', '[self-hosted, bf-ci]')
+        body = """${{ format('{{"token":"{0}"}}', secrets.DEPLOY_TOKEN) }}"""
+        for name, env in {
+            'closing braces in a literal': '        env:\n          BODY: ' + body + '\n',
+            'the same in a flow mapping': '        env: {BODY: ' + body + '}\n',
+            'doubled quote before a #': "        env:\n          V: 'it''s # ${{ secrets.DEPLOY_TOKEN }}'\n",
+            'second line of a quoted string':
+                '        env:\n          V: "one\n            two # ${{ secrets.DEPLOY_TOKEN }}"  # note\n',
+            'escaped line feed': '        env:\n          V: "${{\\nsecrets.DEPLOY_TOKEN }}"\n',
+        }.items():
+            with self.subTest(name):
+                problems = lint.check_workflow(build + env)
+                self.assertEqual(len(problems), 1)
+                self.assertIn('uses credentials (secrets.DEPLOY_TOKEN)', problems[0])
+
+    def test_text_that_could_hide_a_credential_is_an_error(self):
+        for value in ('"\\x24{{ secrets.DEPLOY_TOKEN }}"', '"\\u0024{{ secrets.DEPLOY_TOKEN }}"',
+                      '"${{ sec\\\n            rets.DEPLOY_TOKEN }}"', "${{ secrets.DEPLOY_TOKEN ' }}",
+                      '["a\n            b # ${{ secrets.DEPLOY_TOKEN }}"]'):
+            with self.subTest(value=value), self.assertRaises(lint.ParseError):
+                lint.check_workflow(COMPLIANT + '        env:\n          VALUE: ' + value + '\n')
+
+    def test_workflow_default_shell_reaches_every_job(self):
+        build = COMPLIANT.replace('[self-hosted, studio]', '[self-hosted, bf-ci]')
+        text = build.replace('jobs:\n', 'defaults:\n  run:\n    shell: bf-secret -- bash {0}\njobs:\n')
+        problems = lint.check_workflow(text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn('uses credentials (bf-secret)', problems[0])
+
+    def test_reusable_call_cannot_rename_a_credential_to_an_exempt_name(self):
+        call = '  shared:\n    uses: {}\n    secrets:\n      GOOGLE_SERVICES_JSON: ${{{{ secrets.{} }}}}\n'
+        for called in ('./.github/workflows/build.yml', 'exampleowner/tools/.github/workflows/ci.yml@main'):
+            with self.subTest(called=called):
+                same = COMPLIANT + call.format(called, 'GOOGLE_SERVICES_JSON')
+                self.assertEqual(lint.check_workflow(same, 'ExampleOwner'), [])
+                problems = lint.check_workflow(COMPLIANT + call.format(called, 'DEPLOY_KEY'), 'ExampleOwner')
+                self.assertIn('passes secrets.DEPLOY_KEY as GOOGLE_SERVICES_JSON', problems[-1])
+
+    def test_credentials_passed_to_another_repository_are_flagged(self):
+        call = '  shared:\n    uses: {}\n    secrets:{}\n'
+        named = '\n      token: ${{ secrets.DEPLOY_TOKEN }}'
+        for passed, used in ((' inherit', 'secrets'), (named, 'secrets.DEPLOY_TOKEN')):
+            with self.subTest(passed=passed):
+                # A local file is checked on its own; another repository may be public or absent.
+                local = COMPLIANT + call.format('./.github/workflows/build.yml', passed)
+                self.assertEqual(lint.check_workflow(local, 'ExampleOwner'), [])
+                other = COMPLIANT + call.format('exampleowner/tools/.github/workflows/ci.yml@main', passed)
+                problems = lint.check_workflow(other, 'ExampleOwner')
+                self.assertEqual(len(problems), 1)
+                self.assertIn('passes credentials (' + used + ')', problems[0])
+
     def test_equivalent_spellings_pass(self):
         variants = [
             COMPLIANT.replace('[self-hosted, studio]', '\n      - self-hosted\n      - "studio"'),

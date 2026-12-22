@@ -7,6 +7,8 @@ workflows committed on the remote-tracking default branch and flags:
 1. A workflow triggered by pull requests without the PR-only cancelling concurrency block.
 2. A job whose runs-on is not exactly [self-hosted, bf-ci] or [self-hosted, studio].
 3. A job that reads a credential and runs anywhere but [self-hosted, studio].
+4. A reusable-workflow call that hands a credential to a workflow this tool cannot check, or
+   renames one to an exempt name.
 
 Public repositories are exempt. It never fetches, edits, or commits.
 Exit status: 0 clean, 1 findings, 2 errors without findings.
@@ -35,6 +37,10 @@ ALLOWED_LABELS = ({'self-hosted', 'bf-ci'}, CREDENTIAL_LABELS)
 NOT_CREDENTIALS = {'GITHUB_TOKEN', 'GOOGLE_SERVICES_JSON'}
 PER_RUN = r'\bgithub\.(?:run_id|run_number|run_attempt|sha)\b'
 PR_TRIGGERS = {'pull_request', 'pull_request_target'}
+# As on GitHub, }} inside a quoted string does not end an expression.
+EXPRESSION = re.compile(r"\$\{\{((?:'[^']*'|[^'}]|\}(?!\}))*)\}\}")
+# Double-quoted escapes the reader decodes. Any other, such as \x24, is an error, never a pass.
+ESCAPES = {'"': '"', '\\': '\\', '/': '/', ' ': ' ', 'n': '\n', 'r': '\r', 't': '\t'}
 
 
 class ParseError(Exception):
@@ -48,19 +54,22 @@ class ParseError(Exception):
 # rule reads them, so an unsupported form becomes an error instead of a silent pass.
 
 def strip_comment(text):
-    quote, escaped = None, False
+    """Return one line without its comment, and whether it ends inside a quoted string."""
+    quote, skip = None, False
     for index, char in enumerate(text):
-        if escaped:
-            escaped = False
+        if skip:
+            skip = False
         elif quote:
-            if char == quote:
+            # A backslash escapes the next character in "..."; a doubled quote stays in '...'.
+            if (quote == '"' and char == '\\') or (quote == "'" and text[index:index + 2] == "''"):
+                skip = True
+            elif char == quote:
                 quote = None
-            escaped = quote == '"' and char == '\\'
-        elif char in '"\'' and (index == 0 or text[index - 1] in ' \t[,:-'):
+        elif char in '"\'' and (index == 0 or text[index - 1] in ' \t[{,:-'):
             quote = char
         elif char == '#' and (index == 0 or text[index - 1] in ' \t'):
-            return text[:index].rstrip()
-    return text.rstrip()
+            return text[:index].rstrip(), False
+    return text.rstrip(), quote is not None
 
 
 class Unterminated(ParseError):
@@ -76,8 +85,14 @@ def scalar(text):
         return value
     if len(text) >= 2 and text[0] == text[-1] and text[0] in '"\'':
         inner = text[1:-1]
-        return inner.replace("''", "'") if text[0] == "'" else inner
+        return inner.replace("''", "'") if text[0] == "'" else re.sub(r'\\(.?)', unescape, inner)
     return text
+
+
+def unescape(match):
+    if match.group(1) not in ESCAPES:
+        raise ParseError('unsupported escape ' + match.group())
+    return ESCAPES[match.group(1)]
 
 
 def flow(text, index):
@@ -143,10 +158,10 @@ def flow_token_end(text, index, stops):
         raise ParseError('anchors inside a flow collection are not supported: ' + text[:60])
     while index < len(text):
         if text.startswith('${{', index):
-            close = text.find('}}', index + 3)
-            if close < 0:
+            expression = EXPRESSION.match(text, index)
+            if not expression:
                 raise Unterminated('unterminated expression: ' + text[:60])
-            index = close + 2
+            index = expression.end()
             continue
         char = text[index]
         if char in '[{':
@@ -174,9 +189,11 @@ class Reader:
     def __init__(self, text):
         self.raw = text.lstrip('\ufeff').replace('\t', '    ').splitlines()
         self.lines = []  # (indent, content) with comments removed; None for blank lines
+        self.quoted = []  # whether each line ends inside a quoted string
         self.anchors = {}
         for line in self.raw:
-            content = strip_comment(line)
+            content, quoted = strip_comment(line)
+            self.quoted.append(quoted)
             if not content.strip() or content.strip() in ('---', '...'):
                 self.lines.append(None)
             else:
@@ -232,11 +249,15 @@ class Reader:
             return self.block_scalar(index, indent)
         if rest and rest[0] == '!':
             return rest, index  # tags: keep raw so checks fail visibly
+        if rest and rest[0] in '"\'':
+            return self.quoted_scalar(rest, index)
         if rest:
             # Scalars and flow collections continue on more-indented lines; join them, then
             # parse the whole value so a multi-line [a,\n b] is read as a list, not a string.
             following = self.next_index(index)
             while following < len(self.lines) and self.lines[following][0] > indent:
+                if rest[0] in '[{' and self.quoted[index - 1]:
+                    raise ParseError('a quoted string spans lines in a flow collection: ' + rest[:60])
                 rest += ' ' + self.lines[following][1]
                 index = following + 1
                 following = self.next_index(index)
@@ -257,6 +278,23 @@ class Reader:
         if child_indent > indent or (child_indent == indent and (content == '-' or content.startswith('- '))):
             return self.block(following, child_indent)
         return None, index
+
+    def quoted_scalar(self, rest, index):
+        """Read a quoted scalar, taking later lines whole because # is no comment inside it."""
+        while True:
+            try:
+                end = flow_token_end(rest, 0, '')
+                break
+            except Unterminated:
+                if index >= len(self.raw):
+                    raise
+            if rest[0] == '"' and (len(rest) - len(rest.rstrip('\\'))) % 2:
+                raise ParseError('unsupported escaped line break: ' + rest[:60])
+            rest += ' ' + self.raw[index].strip()
+            index += 1
+        if rest[end:].strip() and not rest[end:].lstrip().startswith('#'):
+            raise ParseError('text after a quoted scalar: ' + rest[:60])
+        return scalar(rest[:end]), index
 
     def mapping(self, index, indent):
         result = {}
@@ -337,11 +375,18 @@ def strings(value):
             yield from strings(item)
 
 
+def expressions(text):
+    """Return the inside of every ${{ }} in text. Raises ParseError if one never ends."""
+    if '${{' in EXPRESSION.sub('', text):
+        raise ParseError('unterminated expression: ' + text[:60])
+    return EXPRESSION.findall(text)
+
+
 def credentials(value):
     """Name the credentials a parsed value reads, from the secrets context or a secret reader."""
     found = set()
     for text in strings(value):
-        for expression in re.findall(r'\$\{\{(.*?)\}\}', text, re.S):
+        for expression in expressions(text):
             # Quoted literals match first, so a path such as 'secrets/x' is not a reference.
             for match in re.finditer(r"""'(?:[^']|'')*'|(?<![\w.-])secrets\b"""
                                      r"""(?:\s*\.\s*([\w-]+)|\s*\[\s*'([^']+)'\s*\])?""", expression, re.I):
@@ -353,6 +398,27 @@ def credentials(value):
                     found.add('secrets.' + name if name else 'secrets')
         found.update(re.findall(r'\bbf-secret\b|\bop://', text))
     return found
+
+
+def call_problems(name, job, owner):
+    """Check a reusable-workflow call. Its jobs, runners included, live in the called file."""
+    called, passed = job['uses'], job.get('secrets')
+    call = 'job ' + name + ' calls ' + json.dumps(called)
+    local = isinstance(called, str) and called.startswith('./')
+    if not local and not (isinstance(called, str) and owner and called.lower().startswith(owner.lower() + '/')):
+        return [call + '; a reusable workflow outside this owner cannot be checked for its runner']
+    problems = []
+    used = {'secrets'} if compact(passed) == 'inherit' else credentials(passed)
+    if used and not local:
+        # The other repository may be public or not checked out, so nothing else checks it.
+        problems.append(call + ' and passes credentials (' + ', '.join(sorted(used))
+                        + '); a workflow in another repository cannot be checked for its runner')
+    for key, value in passed.items() if isinstance(passed, dict) else ():
+        # The called workflow may use an exempt name anywhere, so it must hold what it says.
+        if key.upper() in NOT_CREDENTIALS and credentials(value):
+            problems.append(call + ' and passes ' + ', '.join(sorted(credentials(value))) + ' as ' + key
+                            + ', a name that is exempt from the credential rule')
+    return problems
 
 
 def check_workflow(text, owner=None):
@@ -368,11 +434,11 @@ def check_workflow(text, owner=None):
         else:
             group = concurrency.get('group')
             # Only text inside ${{ }} is evaluated; a literal "github.ref" is a constant group.
-            expressions = ' '.join(re.findall(r'\$\{\{(.*?)\}\}', group)) if isinstance(group, str) else ''
-            if not (re.search(r'\bgithub\.workflow\b', expressions)
-                    and re.search(r'\bgithub\.ref\b(?!_)', expressions)):
+            evaluated = ' '.join(expressions(group)) if isinstance(group, str) else ''
+            if not (re.search(r'\bgithub\.workflow\b', evaluated)
+                    and re.search(r'\bgithub\.ref\b(?!_)', evaluated)):
                 problems.append('concurrency group must include github.workflow and github.ref')
-            elif re.search(PER_RUN, expressions):
+            elif re.search(PER_RUN, evaluated):
                 # A value unique to each run or push gives every run its own group, so nothing cancels.
                 problems.append('concurrency group must not include a per-run value such as '
                                 'github.run_id or github.sha')
@@ -389,14 +455,7 @@ def check_workflow(text, owner=None):
             raise ParseError('job ' + name + ' is not a block mapping')
         runs_on = job.get('runs-on')
         if runs_on is None and 'uses' in job:
-            called = job['uses']
-            # A local or same-owner workflow is checked in its own repository. Another owner's
-            # workflow picks its own runner, which this tool cannot see.
-            if not (isinstance(called, str) and (called.startswith('./') or (
-                    owner and called.lower().startswith(owner.lower() + '/')))):
-                problems.append('job ' + name + ' calls ' + json.dumps(called)
-                                + '; a reusable workflow outside this owner cannot be checked'
-                                + ' for its runner')
+            problems += call_problems(name, job, owner)
             continue
         labels = runs_on.get('labels') if isinstance(runs_on, dict) else runs_on
         if isinstance(labels, str):
@@ -404,9 +463,9 @@ def check_workflow(text, owner=None):
         chosen = None
         if isinstance(labels, list) and all(isinstance(label, str) for label in labels) and len(labels) == 2:
             chosen = {label.strip() for label in labels}
-        # Every build Mac runner shares one account, so credentials stay off it. A workflow-level
-        # env reaches every job.
-        used = credentials([job, workflow.get('env')])
+        # Every build Mac runner shares one account, so credentials stay off it. Workflow-level
+        # env and defaults reach every job.
+        used = credentials([job, workflow.get('env'), workflow.get('defaults')])
         if used and chosen != CREDENTIAL_LABELS:
             problems.append('job ' + name + ' runs-on ' + json.dumps(runs_on) + ' and uses credentials ('
                             + ', '.join(sorted(used)) + '); must be [self-hosted, studio]')
