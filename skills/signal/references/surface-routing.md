@@ -19,6 +19,7 @@ Select the smallest useful skill set from the Corey Haines Marketing Skills cata
 | Surface | Primary skill | Add when useful |
 | --- | --- | --- |
 | Apple App Store or Google Play listing, screenshots, promo text, subtitle, keywords | `aso` | `app-store-screenshots`, `copy-editing` |
+| TestFlight notes, store release notes, What's New | `copy-editing` | `changelog` for the facts |
 | Marketing website, homepage, landing page, feature page, product page | `copywriting` | `cro`, `seo-audit`, `ai-seo` |
 | Pricing page or offer framing | `cro` | `pricing`, `copywriting` |
 | Paid ads, headline sets, platform ad variants | `ad-creative` | `ads`, `marketing-psychology` |
