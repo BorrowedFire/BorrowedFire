@@ -67,12 +67,55 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(problems, ['concurrency group must include github.workflow and github.ref'])
 
     def test_hosted_and_partial_runners_are_flagged(self):
-        for runs_on in ('ubuntu-latest', '[self-hosted]', '[self-hosted, studio, macOS]',
+        for runs_on in ('ubuntu-latest', '[self-hosted]', '[self-hosted, studio, macOS]', 'bf-ci',
+                        '[self-hosted, bf-ci, studio]', '[self-hosted, mini]',
                         '${{ matrix.os }}', '\n      - self-hosted\n      - linux'):
             with self.subTest(runs_on=runs_on):
                 problems = lint.check_workflow(COMPLIANT.replace('[self-hosted, studio]', runs_on))
                 self.assertEqual(len(problems), 1)
                 self.assertTrue(problems[0].startswith('job test runs-on'))
+
+    def test_build_mac_runs_jobs_without_credentials(self):
+        build = COMPLIANT.replace('[self-hosted, studio]', '[self-hosted, bf-ci]')
+        self.assertEqual(lint.check_workflow(build), [])
+        # The run's own token, app configuration and a mere path are not service credentials.
+        for value in ('${{ github.token }}', '${{ secrets.GITHUB_TOKEN }}', '${{ secrets.GOOGLE_SERVICES_JSON }}',
+                      "${{ hashFiles('secrets/example') }}", '${{ steps.secrets.outputs.count }}'):
+            with self.subTest(value=value):
+                self.assertEqual(lint.check_workflow(build + '        env:\n          VALUE: ' + value + '\n'), [])
+
+    def test_credential_job_must_stay_on_the_studio(self):
+        build = COMPLIANT.replace('[self-hosted, studio]', '[self-hosted, bf-ci]')
+        step = '      - name: Deploy\n'
+        cases = {
+            step + '        env:\n          TOKEN: ${{ secrets.DEPLOY_TOKEN }}\n': 'secrets.DEPLOY_TOKEN',
+            step + '        env: {TOKEN: "${{ secrets.DEPLOY_TOKEN }}"}\n': 'secrets.DEPLOY_TOKEN',
+            step + '        with:\n          token: ${{ secrets.GITHUB_TOKEN || secrets.deploy_token }}\n':
+                'secrets.DEPLOY_TOKEN',
+            step + "        run: |\n          deploy '${{ secrets['DEPLOY_TOKEN'] }}'\n": 'secrets.DEPLOY_TOKEN',
+            step + '        env:\n          ALL: ${{ toJSON(secrets) }}\n': 'secrets',
+            step + '        run: bf-secret --env TOKEN=op://Vault/Item/field -- deploy\n': 'bf-secret, op://',
+        }
+        for text, used in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(lint.check_workflow(build + text),
+                                 ['job test runs-on ["self-hosted", "bf-ci"] and uses credentials (' + used
+                                  + '); must be [self-hosted, studio]'])
+                self.assertEqual(lint.check_workflow(COMPLIANT + text), [])
+
+    def test_shared_credentials_reach_every_job_that_uses_them(self):
+        two = COMPLIANT + '  build:\n    runs-on: [self-hosted, bf-ci]\n    steps:\n      - run: make\n'
+        self.assertEqual(lint.check_workflow(two), [])
+        top = two.replace('jobs:\n', 'env:\n  TOKEN: ${{ secrets.DEPLOY_TOKEN }}\njobs:\n')
+        # A step defined in the Studio job and reused through an alias carries its credential along.
+        alias = two.replace('      - uses: actions/checkout@v4\n',
+                            '      - &deploy\n        run: deploy ${{ secrets.DEPLOY_TOKEN }}\n') + '      - *deploy\n'
+        for text in (top, alias):
+            with self.subTest(text=text):
+                problems = lint.check_workflow(text)
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith('job build runs-on'))
+                self.assertIn('uses credentials (secrets.DEPLOY_TOKEN)', problems[0])
 
     def test_equivalent_spellings_pass(self):
         variants = [
@@ -91,9 +134,9 @@ class CheckTests(unittest.TestCase):
             'on: {pull_request: {}}\njobs:\n  t:\n    runs-on: [self-hosted, studio]\n':
                 ['runs on pull requests without the PR-only concurrency block'],
             'on: push\njobs: {build: {runs-on: ubuntu-latest}}\n':
-                ['job build runs-on "ubuntu-latest"; must be [self-hosted, studio]'],
+                ['job build runs-on "ubuntu-latest"; must be [self-hosted, bf-ci] or [self-hosted, studio]'],
             'on: push\njobs:\n  build: {runs-on: ubuntu-latest}\n':
-                ['job build runs-on "ubuntu-latest"; must be [self-hosted, studio]'],
+                ['job build runs-on "ubuntu-latest"; must be [self-hosted, bf-ci] or [self-hosted, studio]'],
             COMPLIANT.replace(GOOD_CONCURRENCY, 'concurrency: {group: ${{ github.workflow }}-${{ github.ref }}, '
                               "cancel-in-progress: ${{ github.event_name == 'pull_request' }}}\n"): [],
         }
@@ -104,6 +147,7 @@ class CheckTests(unittest.TestCase):
     def test_unsupported_forms_are_errors_not_passes(self):
         for text in ('jobs:\n  t:\n    runs-on: [self-hosted, studio]\n',
                      'on: !custom push\njobs:\n  t:\n    runs-on: [self-hosted, studio]\n',
+                     COMPLIANT + '        env: {TOKEN: *shared}\n',
                      'on: *missing\njobs:\n  t:\n    runs-on: [self-hosted, studio]\n'):
             with self.subTest(text=text), self.assertRaises(lint.ParseError):
                 lint.check_workflow(text)
@@ -114,6 +158,8 @@ class CheckTests(unittest.TestCase):
             COMPLIANT.replace('[self-hosted, studio]', '[self-hosted, studio,\n    ]'),
             # A nested flow sequence elsewhere in the file.
             COMPLIANT.replace('branches: [main]', 'branches: [[main]]'),
+            # Escaped quotes inside a double-quoted scalar, in a flow collection and before a #.
+            COMPLIANT + '        env: {ARGS: "-DNAME=\\"a, b\\"", NOTE: "a \\"b\\" # c"}\n',
             # An anchored runs-on reused through an alias.
             COMPLIANT.replace('[self-hosted, studio]', '&studio [self-hosted, studio]')
             + '  lint:\n    runs-on: *studio\n    steps: []\n',
@@ -170,7 +216,7 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(lint.check_workflow(COMPLIANT.replace('github.ref }}', 'github.ref_type }}')),
                          ['concurrency group must include github.workflow and github.ref'])
 
-    def test_non_pr_workflow_needs_only_the_studio_runner(self):
+    def test_non_pr_workflow_needs_only_an_allowed_runner(self):
         text = COMPLIANT.replace('  pull_request:\n', '  workflow_dispatch:\n').replace(GOOD_CONCURRENCY, '')
         self.assertEqual(lint.check_workflow(text), [])
 

@@ -5,7 +5,8 @@ Read-only. For each private GitHub repository checked out under the root, this r
 workflows committed on the remote-tracking default branch and flags:
 
 1. A workflow triggered by pull requests without the PR-only cancelling concurrency block.
-2. A job whose runs-on is not exactly the [self-hosted, studio] label set.
+2. A job whose runs-on is not exactly [self-hosted, bf-ci] or [self-hosted, studio].
+3. A job that reads a credential and runs anywhere but [self-hosted, studio].
 
 Public repositories are exempt. It never fetches, edits, or commits.
 Exit status: 0 clean, 1 findings, 2 errors without findings.
@@ -27,7 +28,11 @@ SEARCH = ('Apps/*', 'Website/*', 'BorrowedFire')
 CACHE_DAYS = 7
 BUDGET_SECONDS = 90  # Stay inside the session update check's 120-second limit.
 REQUIRED_CANCEL = "${{ github.event_name == 'pull_request' }}"
-REQUIRED_LABELS = {'self-hosted', 'studio'}
+CREDENTIAL_LABELS = {'self-hosted', 'studio'}
+ALLOWED_LABELS = ({'self-hosted', 'bf-ci'}, CREDENTIAL_LABELS)
+# GITHUB_TOKEN is the run's own short-lived token. google-services.json ships inside the Android
+# app, so it is app configuration, not a deploy or service credential.
+NOT_CREDENTIALS = {'GITHUB_TOKEN', 'GOOGLE_SERVICES_JSON'}
 PER_RUN = r'\bgithub\.(?:run_id|run_number|run_attempt|sha)\b'
 PR_TRIGGERS = {'pull_request', 'pull_request_target'}
 
@@ -43,11 +48,14 @@ class ParseError(Exception):
 # rule reads them, so an unsupported form becomes an error instead of a silent pass.
 
 def strip_comment(text):
-    quote = None
+    quote, escaped = None, False
     for index, char in enumerate(text):
-        if quote:
+        if escaped:
+            escaped = False
+        elif quote:
             if char == quote:
                 quote = None
+            escaped = quote == '"' and char == '\\'
         elif char in '"\'' and (index == 0 or text[index - 1] in ' \t[,:-'):
             quote = char
         elif char == '#' and (index == 0 or text[index - 1] in ' \t'):
@@ -121,6 +129,9 @@ def flow_token_end(text, index, stops):
         quote = text[index]
         index += 1
         while index < len(text):
+            if quote == '"' and text[index] == '\\':
+                index += 2  # An escaped character, such as \", never ends the scalar.
+                continue
             if text[index] == quote:
                 if quote == "'" and text[index + 1:index + 2] == "'":
                     index += 2
@@ -128,6 +139,8 @@ def flow_token_end(text, index, stops):
                 return index + 1
             index += 1
         raise Unterminated('unterminated quoted scalar: ' + text[:60])
+    if text[index] in '&*':
+        raise ParseError('anchors inside a flow collection are not supported: ' + text[:60])
     while index < len(text):
         if text.startswith('${{', index):
             close = text.find('}}', index + 3)
@@ -286,7 +299,7 @@ class Reader:
                 self.lines[index] = (offset, item)
                 value, index = self.mapping(index, offset)
             else:
-                value, index = scalar(item), index + 1
+                value, index = self.value_after_key(item, index + 1, indent)
             result.append(value)
 
 
@@ -313,6 +326,33 @@ def triggers(workflow):
 
 def compact(text):
     return re.sub(r'\s+', ' ', text.strip()) if isinstance(text, str) else text
+
+
+def strings(value):
+    """Yield every string in a parsed value."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (list, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings(item)
+
+
+def credentials(value):
+    """Name the credentials a parsed value reads, from the secrets context or a secret reader."""
+    found = set()
+    for text in strings(value):
+        for expression in re.findall(r'\$\{\{(.*?)\}\}', text, re.S):
+            # Quoted literals match first, so a path such as 'secrets/x' is not a reference.
+            for match in re.finditer(r"""'(?:[^']|'')*'|(?<![\w.-])secrets\b"""
+                                     r"""(?:\s*\.\s*([\w-]+)|\s*\[\s*'([^']+)'\s*\])?""", expression, re.I):
+                if match.group().startswith("'"):
+                    continue
+                name = (match.group(1) or match.group(2) or '').upper()
+                if name not in NOT_CREDENTIALS:
+                    # Without a fixed name, as in toJSON(secrets), any secret could be read.
+                    found.add('secrets.' + name if name else 'secrets')
+        found.update(re.findall(r'\bbf-secret\b|\bop://', text))
+    return found
 
 
 def check_workflow(text, owner=None):
@@ -356,15 +396,23 @@ def check_workflow(text, owner=None):
                     owner and called.lower().startswith(owner.lower() + '/')))):
                 problems.append('job ' + name + ' calls ' + json.dumps(called)
                                 + '; a reusable workflow outside this owner cannot be checked'
-                                + ' for [self-hosted, studio]')
+                                + ' for its runner')
             continue
         labels = runs_on.get('labels') if isinstance(runs_on, dict) else runs_on
         if isinstance(labels, str):
             labels = [labels]
-        if not (isinstance(labels, list) and all(isinstance(label, str) for label in labels)
-                and {label.strip() for label in labels} == REQUIRED_LABELS and len(labels) == 2):
+        chosen = None
+        if isinstance(labels, list) and all(isinstance(label, str) for label in labels) and len(labels) == 2:
+            chosen = {label.strip() for label in labels}
+        # Every build Mac runner shares one account, so credentials stay off it. A workflow-level
+        # env reaches every job.
+        used = credentials([job, workflow.get('env')])
+        if used and chosen != CREDENTIAL_LABELS:
+            problems.append('job ' + name + ' runs-on ' + json.dumps(runs_on) + ' and uses credentials ('
+                            + ', '.join(sorted(used)) + '); must be [self-hosted, studio]')
+        elif chosen not in ALLOWED_LABELS:
             problems.append('job ' + name + ' runs-on ' + json.dumps(runs_on)
-                            + '; must be [self-hosted, studio]')
+                            + '; must be [self-hosted, bf-ci] or [self-hosted, studio]')
     return problems
 
 

@@ -294,7 +294,11 @@ After a current install, the check also runs [`tools/ci-lint.py`](tools/ci-lint.
 its result under `ci_lint`. The linter reads the committed default-branch workflows of each
 private repository under `~/Developer/BorrowedFire` (`Apps/*`, `Website/*`, `BorrowedFire`;
 override with `ci_lint_root` in the updater config). It flags pull-request workflows without the
-PR-only cancelling `concurrency` block and jobs whose `runs-on` is not `[self-hosted, studio]`.
+PR-only cancelling `concurrency` block and jobs whose `runs-on` is neither `[self-hosted, bf-ci]`
+nor `[self-hosted, studio]`. A job that reads a credential must run on `[self-hosted, studio]`:
+that means any `secrets` value except `GITHUB_TOKEN` and `GOOGLE_SERVICES_JSON`, a workflow-level
+`env` that holds one, `bf-secret` or an `op://` reference. The linter can't see a credential that
+a script reads on its own.
 Public repositories are exempt. It never fetches; when a local default branch differs from
 GitHub, it lists that repository under `stale` so old results are visible. It is advisory:
 findings and errors never block or fail the update. Run it directly with `python3 tools/ci-lint.py` (add `--json` for the full report); it
