@@ -98,6 +98,7 @@ on an enrolled machine can hand work to a model that fits it. Other harnesses do
 
 | Agent | Model | Work |
 |---|---|---|
+| [worker](agents/worker.md) | Opus | The default helper. Carries only the everyday tools, so it starts light. |
 | [Explore](agents/Explore.md) | Haiku | Read-only file search; replaces the built-in Explore, which runs on the session's model. |
 | [log-reader](agents/log-reader.md) | Haiku | Reports each failure from test, build, and CI logs. |
 | [implementer](agents/implementer.md) | Sonnet | Makes a well-scoped change from a clear spec and runs the named checks. |

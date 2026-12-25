@@ -1,6 +1,7 @@
 ---
 name: implementer
 description: Makes a well-scoped code change from a clear spec, then runs the named checks. Use for bug fixes and small features whose design is already decided. Don't use for migrations, performance work, security changes, or design decisions.
+tools: Bash, Read, Edit, Write, Grep, Glob, Skill, Monitor, TaskStop, WebFetch, WebSearch, SendMessage
 model: sonnet
 effort: medium
 ---
