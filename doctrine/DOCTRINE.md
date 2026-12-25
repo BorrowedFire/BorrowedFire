@@ -136,7 +136,10 @@ local tier when one is available. Never hardcode private endpoints, caps, or pro
 **Model choice.** In Claude sessions, use the smallest model and effort that reliably finish the
 task. The installed agents carry the defaults: `Explore` and `log-reader` run on Haiku for
 finding files and reading logs and test output, `implementer` runs on Sonnet for well-scoped
-edits from a clear spec, and `reviewer` runs on Opus at high effort for independent review. Keep
+edits from a clear spec, and `reviewer` runs on Opus at high effort for independent review.
+`worker` runs on Opus at medium and is the default for other delegated work: it carries only the
+everyday tools. Use `general-purpose` when the job needs a connector, a browser or simulator
+tool, an artifact, or helpers of its own. Keep
 design decisions and edits without a clear spec on the session's main model. A clear spec does
 not make migrations, performance work, or security work Sonnet work. Give a cheaper model only
 work whose mistakes are easy to spot. When a result falls short, first add an automatic check,
