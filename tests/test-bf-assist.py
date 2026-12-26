@@ -751,7 +751,7 @@ class BfAssist(unittest.TestCase):
             code, _, err = self.batch('#%d' % n, '--last-kind', 'slow start', env=env)
             self.assertEqual(code, 2)
             self.assertIn('STOP: review time is up for export', err)
-        self.assertEqual([p['key'] for p in self.reviews('export')['parts']], ['example-org/app#14'])  # refused parts are not kept
+        self.assertEqual([p['pr'] for p in self.reviews('export')['parts']], [14])  # refused parts are not kept
         code, _, err = self.batch('#14', change='export-part-two', env=env)  # a new name for a counted part
         self.assertEqual(code, 2)
         self.assertIn('already part of "export"', err)
@@ -774,15 +774,51 @@ class BfAssist(unittest.TestCase):
         self.assertEqual(self.batch('branch:main', change='notes', env=env)[0], 2)
         self.assertEqual(self.batch('#12', change='settings', env=env, cwd=self.WEB)[0], 0)  # another repository
         self.assertEqual(len(self.reviews('settings')['batches']), 1)
-        self.assertEqual(self.call(['review', 'batch', 'settings', '--last-kind', 'none'], env=env)[0], 1)  # which of the two?
+        self.assertEqual(self.call(['review', 'batch', 'settings', '--last-kind', 'none'], env=env)[0], 2)  # which of the two?
         path = self.home / '.local/share/bf-assist/reviews.json'
-        path.write_text(json.dumps([r for r in json.loads(path.read_text()) if 'web' not in r['parts'][0]['key']]))
+        path.write_text(json.dumps([r for r in json.loads(path.read_text()) if 'web' not in r['repo']]))
         self.reviews('settings', back=24 * 60)
         self.reviews('tidy', back=24 * 60)
         self.assertEqual(self.batch('branch:main', change='notes', env=env)[0], 0)  # a branch alone is free after a day
         self.assertEqual(self.batch('#9001', change='settings', env=env)[0], 0)  # and so is the name, for another PR
         self.assertEqual(self.batch('#14', change='fresh', env=env)[0], 2)  # the counted PR itself stays counted
         self.assertEqual(self.batch('#14', '--last-kind', 'none', change='settings', env=env)[0], 2)
+
+    def test_review_commands_leave_another_repository_alone(self):
+        env = self.reviews(review_gate='block')
+        self.spend(env)  # "export" in app only
+        path = self.home / '.local/share/bf-assist/reviews.json'
+        for args in (['batch', 'export', '--last-kind', 'none'], ['extra', 'export', 'wrong total']):
+            with self.subTest(args):
+                before = path.read_text()
+                code, _, err = self.call(['review', *args], env=env, cwd=self.WEB)
+                self.assertEqual(code, 2)
+                self.assertIn('no review record is named "export" in example-org/web', err)
+                self.assertEqual(path.read_text(), before)
+        self.assertEqual(self.call(['review', 'extra', 'export', 'wrong total'], env=env, cwd=self.REPO)[0], 0)
+        self.assertEqual(self.batch('#14', '--last-kind', 'none', env=env)[0], 0)
+        app = self.reviews('export')
+        yes = ['review', 'extra', 'export', '--yes', 'Yes, merge the export extra']
+        self.assertEqual(self.call(yes, env=env, cwd=self.WEB)[0], 2)
+        self.batch('#12', env=env, cwd=self.WEB)  # now web has an "export" too, and the commands there use that one
+        self.assertEqual(self.call(['review', 'batch', 'export', '--last-kind', 'none'], env=env, cwd=self.WEB)[0], 0)
+        self.assertEqual(self.call(yes, env=env, cwd=self.WEB)[0], 2)
+        self.assertEqual(json.loads(path.read_text())[0], app)
+        self.assertEqual(self.pre('gh pr merge 14 --squash', env=env)[0], 2)  # still waits for its own yes
+        self.assertIn('more than one', self.call(yes, env=env)[2])  # outside a repository
+        self.assertEqual(self.call(yes, env=env, cwd=self.REPO)[0], 0)
+        self.assertEqual(self.pre('gh pr merge 14 --squash', env=env)[0], 0)
+
+    def test_review_branch_named_like_a_number_is_not_that_pr(self):
+        env = self.reviews(review_gate='block')
+        self.assertEqual(self.batch('branch:14', change='numbers', env=env)[0], 0)
+        code, _, err = self.pre('gh pr merge 14 --squash', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('example-org/app#14 has no review record', err)
+        self.assertEqual(self.batch('#14', env=env)[0], 0)  # its own record, not part of "numbers"
+        self.assertEqual(self.batch('branch:14', change='export', env=env)[0], 2)
+        self.assertEqual([len(r['parts']) for r in json.loads((self.home / '.local/share/bf-assist/reviews.json').read_text())], [1, 1])
+        self.assertEqual(self.batch('branch:feat/clean', change='other', env=env)[0], 2)  # PR 14's own head branch, from GitHub
 
     def test_review_deadline_and_owner_yes(self):
         env = self.reviews()

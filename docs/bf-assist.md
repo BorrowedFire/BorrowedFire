@@ -139,8 +139,10 @@ change. It gives one batch and 30 minutes, and prints a line for the ledger. Aft
 When a batch's results are in, run `bf-assist review batch <change> --last-kind WORDS` with no PR.
 It records what the batch found and starts nothing.
 
-A new PR or branch joins a change of the same name only in the same repository, within a day of its
-last batch. After that, the name and the branch are free again. A PR stays with its change.
+A record belongs to one repository. The commands that name only a change use the record of the
+repository they run in, and refuse if it has none. Outside a repository, they refuse if more than
+one record has that name. A PR and a branch are separate parts, tied only by the head branch GitHub
+gives for the PR. A new part joins a change of the same name within a day of its last batch. After that, the name and the branch are free again. A PR stays with its change.
 
 Status puts one `TIME` line first. It names the open changes at their limit, except those whose
 last batch found nothing. The merge gate looks for a missing record and for a used extra without the

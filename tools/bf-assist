@@ -1347,47 +1347,52 @@ def load_reviews():
         return json.load(f)
 
 
-def repo_of(part):
-    return part["key"].rsplit("#", 1)[0]
+def repo_at(cwd):
+    """The repository a folder is in: owner/repo, or its Git folder when it has no GitHub origin. "" outside one."""
+    owner, name = slug_of(cwd)
+    return ("%s/%s" % (owner, name)).lower() if owner else run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
+
+
+def part_name(repo, pr, branch):
+    return "%s#%d" % (repo, pr) if pr else "%s branch:%s" % (repo, branch)
 
 
 def review_recent(rec):
     return NOW - when(rec["batches"][-1]["at"]) < dt.timedelta(days=1)
 
 
-def review_of(recs, part):
-    """The record that holds this PR, or that had a batch on its branch in the last day. Two PR numbers never match by branch."""
-    is_pr = re.search(r"#\d+$", part["key"])
-    ids = {part["key"], part.get("branch")}
-    return next((r for r in recs[::-1] if is_pr and any(p["key"] == part["key"] for p in r["parts"])), None) or \
-        next((r for r in recs[::-1] if review_recent(r) and any(p["key"] in ids or part["key"] == p.get("branch") for p in r["parts"])), None)
+def review_of(recs, repo, pr, branch):
+    """This repository's record that holds the PR, or that had a batch on its branch in the last day. A part is one PR or one
+    branch. A PR's "branch" is the head branch GitHub gave for it, the only thing that ties the two together."""
+    mine = [r for r in recs[::-1] if r["repo"] == repo]
+    return next((r for r in mine if pr and any(p["pr"] == pr for p in r["parts"])), None) or \
+        next((r for r in mine if branch and review_recent(r) and any(p["branch"] == branch and not (pr and p["pr"]) for p in r["parts"])), None)
 
 
-def review_named(recs, change):
-    """The newest record with this name, in this folder's repository when it has one."""
-    named = [r for r in recs if r["change"] == change]
-    owner, name = slug_of(os.getcwd())
-    here = [r for r in named if owner and repo_of(r["parts"][0]) == ("%s/%s" % (owner, name)).lower()] or named
-    if len({repo_of(r["parts"][0]) for r in here}) > 1:
-        sys.exit("bf-assist: more than one repository has a change named \"%s\": run this inside the right one" % change)
-    return here[-1] if here else None
+def review_named(recs, change, repo):
+    """(the newest record with this name in this repository, None) or (None, why not). Outside a repository, the only one anywhere."""
+    named = [r for r in recs if r["change"] == change and r["repo"] == (repo or r["repo"])]
+    if not named:
+        return None, "no review record is named \"%s\"%s" % (change, " in %s. Run this inside the change's own repository" % repo if repo else "")
+    if not repo and len(named) > 1:
+        return None, "more than one review record is named \"%s\" (%s). Run this inside the right repository" % (change, ", ".join(r["repo"] for r in named))
+    return named[-1], None
 
 
 def review_part(text):
-    """({"key", "branch"}, head commit or None) for #12, owner/repo#12, a PR URL or branch:name."""
-    owner, name = slug_of(os.getcwd())
-    repo = ("%s/%s" % (owner, name)).lower() if owner else run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
+    """(repo, PR number or None, branch or None, head commit or None) for #12, owner/repo#12, a PR URL or branch:name."""
+    repo = repo_at(os.getcwd())
     if text.startswith("branch:") and repo and len(text) > 7:
         b = text[7:]
         sha = run(["git", "rev-parse", "--verify", "-q", "refs/heads/" + b]) or run(["git", "rev-parse", "--verify", "-q", "refs/remotes/origin/" + b])
-        return {"key": "%s#%s" % (repo, b)}, sha.strip() or None
+        return repo, None, b, sha.strip() or None
     m = re.fullmatch(r"#?(\d+)", text)
     key = ("%s#%s" % (repo, m.group(1)) if repo else None) if m else ack_key("merge", text, os.getcwd())
     if not key or not re.search(r"#\d+$", key):
         sys.exit("bf-assist: name the PR or branch under review: #12, owner/repo#12, its URL, or branch:name from inside its repository")
-    slug, num = key.rsplit("#", 1)
-    pr = gh_json(["pr", "view", num, "--repo", slug, "--json", "headRefOid,headRefName"], {}, timeout=10)
-    return {"key": key, "branch": "%s#%s" % (slug, pr["headRefName"]) if pr.get("headRefName") else None}, pr.get("headRefOid")
+    repo, num = key.rsplit("#", 1)
+    pr = gh_json(["pr", "view", num, "--repo", repo, "--json", "headRefOid,headRefName"], {}, timeout=10)
+    return repo, int(num), pr.get("headRefName"), pr.get("headRefOid")
 
 
 def review_until(rec):
@@ -1473,24 +1478,25 @@ def review(a):
     if a[1:2] not in (["batch"], ["extra"]) or not change or len(words) + bool(result or (a[1] == "extra" and "--yes" in opts)) < 2 or (a[1] == "batch" and len(words) > 2):
         sys.exit("bf-assist: review batch <change> <#pr or branch:name> [options], or review extra <change> \"<findings it repairs>\" (`bf-assist help`)")
     try:
-        part, sha = review_part(words[1]) if a[1] == "batch" and not result else (None, None)
+        adding = a[1] == "batch" and not result
+        repo, pr, branch, sha = review_part(words[1]) if adding else (repo_at(os.getcwd()), None, None, None)
         ensure_dir(os.path.dirname(REVIEWS))
         with open(REVIEWS + ".lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             recs = load_reviews()
-            rec = review_of(recs, part) if part else review_named(recs, change)
-            if part:
+            rec, why = (review_of(recs, repo, pr, branch), None) if adding else review_named(recs, change, repo)
+            if adding:
                 if rec and rec["change"] != change:
-                    why = "%s is already part of \"%s\". A new name does not start a new count: use that one." % (part["key"], rec["change"])
+                    why = "%s is already part of \"%s\". A new name does not start a new count: use that one." % (part_name(repo, pr, branch), rec["change"])
                 else:  # a new part joins a record of the same name only in its repository, and within a day of its last batch
-                    rec = rec or next((r for r in recs[::-1] if r["change"] == change and repo_of(r["parts"][0]) == repo_of(part) and review_recent(r)), None)
+                    rec = rec or next((r for r in recs[::-1] if r["change"] == change and r["repo"] == repo and review_recent(r)), None)
                     if not rec:
-                        rec = {"change": change, "parts": [], "batches": []}
+                        rec = {"change": change, "repo": repo, "parts": [], "batches": []}
                         recs.append(rec)
                     said, why = review_batch(rec, change, sha, opts)
-                    rec["parts"] = [p for p in rec["parts"] if p["key"] != part["key"]] + [part]
+                    rec["parts"] = [p for p in rec["parts"] if (p["pr"], not pr and p["branch"]) != (pr, not pr and branch)] + [{"pr": pr, "branch": branch}]
             elif not rec:
-                why = "no review record is named \"%s\"" % change
+                pass  # why says what is missing
             elif result:
                 rec["batches"][-1]["kind"], said, why = result, "what the last batch found (%s)" % result, None
             elif "--yes" in opts:
@@ -1514,35 +1520,34 @@ def review(a):
         return 0
     until = owner_time(review_until(rec), {})
     print("logged %s for %s. Its time ends %s." % (said, change, until))
-    if part and not sha:
+    if adding and not sha:
         print("The head commit could not be read, so a second reviewer cannot join this batch.")
     if a[1] == "extra" and "--yes" not in opts:
         print("For the ledger: %s | extra review granted | %s (%s) | one batch, ends %s | only to repair: %s" % (
-            owner_time(NOW, {}), change, ", ".join(p["key"] for p in rec["parts"]), until, rec["extra"]["for"]))
+            owner_time(NOW, {}), change, ", ".join(part_name(rec["repo"], p["pr"], p["branch"]) for p in rec["parts"]), until, rec["extra"]["for"]))
     return 0
 
 
 def review_flags(slugs, prs):
     """One line at most: the changes at their limit with an open PR here, or a branch reviewed in the last day, and a last batch not known to be clean."""
-    here = {k.lower(): "%s#%s" % (k.lower().rsplit("#", 1)[0], v["branch"]) for k, v in prs.items()}
+    numbers = {k.lower() for k in prs}
+    heads = {(k.lower().rsplit("#", 1)[0], v["branch"]) for k, v in prs.items()}
     try:
         over = ["%s (%s)" % (r["change"], review_used(r)) for r in load_reviews()
-                if at_limit(r) and not extra_open(r) and r["batches"][-1].get("kind") != "none" and any(
-                    repo_of(p) in slugs and (p["key"] in here or p["key"] in here.values() or (not re.search(r"#\d+$", p["key"]) and review_recent(r)))
-                    for p in r["parts"])]
+                if at_limit(r) and not extra_open(r) and r["batches"][-1].get("kind") != "none" and r["repo"] in slugs and any(
+                    "%s#%d" % (r["repo"], p["pr"]) in numbers if p["pr"] else review_recent(r) or (r["repo"], p["branch"]) in heads for p in r["parts"])]
     except Exception as e:
         return ["the review record cannot be read (%s), so review batches are not being counted: %s" % (type(e).__name__, REVIEWS)]
     return ["at the review limit: %s%s. For each: finish, one shared fix, or leave the part out" % (
         ", ".join(over[:5]), ", and %d more" % (len(over) - 5) if len(over) > 5 else "")] if over else []
 
 
-def review_problem(repo, target, branch=None):
+def review_problem(repo, pr, branch):
     """What the review record says against merging this PR or branch, or None. A failure here never stops a merge."""
     try:
-        if review_setting("review_gate", "warn") == "off" or not (repo and target):
+        if review_setting("review_gate", "warn") == "off" or not (repo and (pr or branch)):
             return None
-        key = "%s#%s" % (repo, target)
-        rec = review_of(load_reviews(), {"key": key, "branch": "%s#%s" % (repo, branch) if branch else None})
+        key, rec = part_name(repo, pr, branch), review_of(load_reviews(), repo, pr, branch)
         if not rec:
             return "%s has no review record. Count each review with `bf-assist review batch <change> <#pr>` before asking for it" % key
         if any(b["by"] == "extra" for b in rec["batches"]) and not rec["extra"].get("yes"):
@@ -1568,13 +1573,12 @@ def outside_merge(inp):
 
 
 def merge_part(merge, cwd):
-    """(repo, PR number or branch) of a merge as far as the command and its folder say; None for a part that is a variable."""
+    """(repo, PR number, branch) of a merge as far as the command and its folder say. A number names a PR, as gh reads it."""
     repo, target = merge
-    if not repo:
-        owner, name = slug_of(cwd)
-        repo = ("%s/%s" % (owner, name)).lower() if owner else None
-    target = target or run(["git", "-C", cwd, "branch", "--show-current"]).strip()
-    return repo, target if re.fullmatch(r"[\w./:-]+", target) else None
+    if target and target.isdigit():
+        return repo or repo_at(cwd), int(target), None
+    branch = target or run(["git", "-C", cwd, "branch", "--show-current"]).strip()
+    return repo or repo_at(cwd), None, branch if re.fullmatch(r"[\w./:-]+", branch) else None
 
 
 # ---------------------------------------------------------------- hooks
@@ -1741,7 +1745,7 @@ def pre_tool(cfg, inp):
                                  "cannot be checked. Run `bf-assist status`, read the PR's line, then merge it with its number written out.\n")
                 return 2
             key = "%s#%s" % (repo, num or target) if repo else (num or target)
-            problem = review_problem(repo, num or target, (prs.get(key) or {}).get("branch"))
+            problem = review_problem(repo, int(num) if num else None, (prs.get(key) or {}).get("branch") if num else target)
             unreviewed.append(problem)
             if acked("merge", key):
                 continue
