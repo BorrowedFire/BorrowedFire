@@ -7,6 +7,7 @@ inside the project's assist folder (cache, logs it owns) and the review record. 
   bf-assist status [--flags] [--max-age SEC] [--json]   what needs attention, then the detail
   bf-assist brief                                        the short version a hook injects
   bf-assist eta add <due-UTC> <scope...>                 log an ETA (e.g. 2026-12-11T05:30Z "build 72")
+  bf-assist eta new <label...>                           start a new ETA baseline once a build ships or a plan starts
   bf-assist ask list | ask done <n> <how>                owner requests captured by the prompt hook
   bf-assist ack rerun <run-id> <cause and what changed>  required before the gate lets a rerun through
   bf-assist ack merge <pr> <why it is safe>              required to merge past an open flag
@@ -451,6 +452,15 @@ def plan_items(cfg):
     return items
 
 
+def eta_label(cfg):
+    """The heading of the ETA log's latest section: what the current ETAs are measured against."""
+    label = ""
+    for ln in read(cfg["eta_log"]).splitlines():
+        if ln.startswith("## "):
+            label = ln[3:].strip()
+    return label or "this plan"
+
+
 def eta_rows(cfg):
     cur = []
     for ln in read(cfg["eta_log"]).splitlines():
@@ -716,9 +726,10 @@ def status(cfg):
         if len(etas) > 1:
             slip = (last[1] - first[1]).total_seconds() / 3600
             eta_lines.append("  now:   %s, given %s  (%s)" % (owner_time(last[1], cfg), last[0].strftime("%m-%d %H:%MZ"), short(last[2], 60)))
-            eta_lines.append("  moved %+.1f h from the first ETA over %d change(s). Say that number whenever you give an ETA." % (slip, len(etas) - 1))
+            eta_lines.append("  moved %+.1f h from the first ETA for \"%s\" over %d change(s). Say that number whenever you give an ETA." % (slip, short(eta_label(cfg), 50), len(etas) - 1))
+            eta_lines.append("  If that work already shipped, run `bf-assist eta new <next work>` so the next ETA starts a fresh baseline.")
         if NOW > last[1] and counts["open"] + counts["gap"] > 0:
-            flag("ETA", "the latest ETA (%s) has passed with work still open: tell the owner the new one and how far it moved from the first" % owner_time(last[1], cfg))
+            flag("ETA", "the latest ETA (%s) has passed with work still open: tell the owner the new one and how far it moved from the first, or run `bf-assist eta new` if that work shipped" % owner_time(last[1], cfg))
     else:
         eta_lines.append("  none logged. Before giving one: every plan item has a PR or an owner, then `bf-assist eta add`")
 
@@ -1931,8 +1942,16 @@ def main():
             append(cfg["eta_log"], "# ETA log\n\nOne line per ETA given to the owner, in UTC. Start a new `## ` heading when a new plan starts.\n\n## " + os.path.basename(cfg["plan"]), own)
         append(cfg["eta_log"], "- %s | due %s | %s" % (NOW.strftime("%Y-%m-%dT%H:%MZ"), due.strftime("%Y-%m-%dT%H:%MZ"), " ".join(a[3:])), own)
         rows = eta_rows(cfg)
-        print("logged. Due %s. %s" % (owner_time(due, cfg), ("This is %+.1f h from the first ETA (%s): say so." % (
-            (due - rows[0][1]).total_seconds() / 3600, owner_time(rows[0][1], cfg))) if len(rows) > 1 else "This is the first ETA for this plan."))
+        label = short(eta_label(cfg), 50)
+        print("logged. Due %s. %s" % (owner_time(due, cfg), ("This is %+.1f h from the first ETA for \"%s\" (%s): say so." % (
+            (due - rows[0][1]).total_seconds() / 3600, label, owner_time(rows[0][1], cfg))) if len(rows) > 1 else "This is the first ETA for \"%s\"." % label))
+    elif cmd == "eta" and len(a) >= 3 and a[1] == "new":
+        label = " ".join(a[2:]).replace("\n", " ").strip()
+        own = os.path.dirname(cfg["eta_log"]) == cfg["state"]
+        if not os.path.exists(cfg["eta_log"]):
+            append(cfg["eta_log"], "# ETA log\n\nOne line per ETA given to the owner, in UTC. Start a new `## ` heading when a new plan starts.", own)
+        append(cfg["eta_log"], "\n## %s (%s)" % (label, NOW.strftime("%Y-%m-%d")), own)
+        print("New ETA baseline: \"%s\". The next `bf-assist eta add` is its first ETA; earlier ETAs no longer count toward how far it moved." % label)
     elif cmd == "ask" and len(a) >= 2 and a[1] == "list":
         for r in asks(cfg):
             print("%3d %s %s %s" % (r["n"], "done" if r["done"] else "OPEN", r["ts"][:16], short(r["text"], 140) + ((" -> " + r["done"]) if r["done"] else "")))

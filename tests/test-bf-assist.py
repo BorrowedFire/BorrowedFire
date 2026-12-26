@@ -1136,6 +1136,17 @@ class BfAssist(unittest.TestCase):
         _, out, _ = self.call(['eta', 'add', '2026-12-11T03:30Z', 'build 72 after review'], cwd=self.REPO)
         self.assertIn('+2.5 h from the first ETA', out)
 
+    def test_eta_new_resets_the_baseline(self):
+        self.call(['eta', 'add', '2026-12-11T01:00Z', 'build 72'], cwd=self.REPO)
+        self.call(['eta', 'add', '2026-12-11T09:00Z', 'build 72 after review'], cwd=self.REPO)
+        code, out, _ = self.call(['eta', 'new', 'build 73'], cwd=self.REPO)
+        self.assertEqual(code, 0)
+        self.assertIn('New ETA baseline: "build 73"', out)
+        _, out, _ = self.call(['eta', 'add', '2026-12-12T02:00Z', 'build 73'], cwd=self.REPO)
+        self.assertIn('This is the first ETA for "build 73', out)
+        _, out, _ = self.call(['eta', 'add', '2026-12-12T03:00Z', 'build 73 after fixes'], cwd=self.REPO)
+        self.assertIn('+1.0 h from the first ETA for "build 73', out)
+
     # ------------------------------------------------------------ projects and other commands
 
     def test_unregistered_folder(self):
