@@ -2,7 +2,7 @@
 """bf-assist: keeps an agent on its plan and honest, in any project and any agent tool.
 
 It is one read-mostly tool. It reads GitHub (gh), git and the project's plan files. It writes only
-inside the project's assist folder (cache, logs it owns). It never pushes, merges, reruns or kills.
+inside the project's assist folder (cache, logs it owns) and the review record. It never pushes, merges, reruns or kills.
 
   bf-assist status [--flags] [--max-age SEC] [--json]   what needs attention, then the detail
   bf-assist brief                                        the short version a hook injects
@@ -10,10 +10,27 @@ inside the project's assist folder (cache, logs it owns). It never pushes, merge
   bf-assist ask list | ask done <n> <how>                owner requests captured by the prompt hook
   bf-assist ack rerun <run-id> <cause and what changed>  required before the gate lets a rerun through
   bf-assist ack merge <pr> <why it is safe>              required to merge past an open flag
+  bf-assist review batch <change> <#pr or branch:name>   count a review batch BEFORE asking for the review (see below)
+  bf-assist review extra <change> <findings it repairs>  the one extra review; only the lead named in the registry runs it
   bf-assist handoff                                      write handoff.md for a fresh session
   bf-assist fleet                                        one line per registered project
   bf-assist memory-lint [DIR]                            size, duplicates and stale rules in a memory folder
   bf-assist hook <session-start|prompt|pre-tool|post-tool|stop|pre-compact>   (reads hook JSON on stdin)
+
+Review limit: 3 batches or 60 minutes from the first one, whichever ends first, for the whole change. Give
+every PR and branch of a change the same <change> name. The commands work in any folder. Options for batch:
+  --reviewer NAME     who reviews. The other required reviewer joins the open batch by giving its own name
+                      on the same commit. The same reviewer again is a retry, and a retry is a new batch
+  --last-kind WORDS   from batch 2 on: the kind of fix-now problem the last batch found, or none
+  --shared-fix WHAT   once per change: the one fix for a kind of problem that came back
+  --left-out WHAT     the part removed instead. Its review still uses a batch
+  --yes WORDS         past the limit: the owner's own words, kept as given
+When a batch's results are in, record them with no PR named, so status knows a clean change from a stuck one:
+bf-assist review batch <change> --last-kind WORDS
+"review extra" gives 30 minutes and one batch, once per change. If that batch was used, the merge gate wants the
+owner's yes that names it: bf-assist review extra <change> --yes WORDS. Registry settings, beside "projects":
+"review_lead" (who grants extras), "review_extra": false (no extras), "review_gate": "off", "warn" (default) or
+"block" (what the merge gate does about a missing record or an extra without that yes).
 
 Project lookup: --project NAME, or the registry entry whose "match" path contains the working
 directory (a hook uses the tool call's own "workdir" when its JSON has one, else its "cwd"). An
@@ -729,7 +746,9 @@ def status(cfg):
         if len(many) > 6:
             flags[:] = [f for f in flags if f[0] != kind]
             flag(kind, "%d branches or PRs %s (see the detail below). Oldest: %s" % (len(many), what, short(many[-1][1], 90)))
-    rank = {"GH": 0, "PLAN": 1, "CI": 2, "CONFLICT": 3, "REVIEW": 4, "UNPUSHED": 5, "ETA": 6, "ASKS": 7, "SESSION": 8, "IDLE": 9}
+    for line in review_flags(data["repos"], data["prs"]):
+        flag("TIME", line)
+    rank = {"TIME": -1, "GH": 0, "PLAN": 1, "CI": 2, "CONFLICT": 3, "REVIEW": 4, "UNPUSHED": 5, "ETA": 6, "ASKS": 7, "SESSION": 8, "IDLE": 9}
     flags.sort(key=lambda f: rank.get(f[0], 99))
     out.append("STATUS %s  %s (%s)   plan: %s%s" % (cfg["name"], NOW.strftime("%Y-%m-%d %H:%MZ"), owner_time(NOW, cfg), cfg["plan"].replace(HOME, "~"),
                                                   ("   ** NO PR DATA: %s **" % data["gh"]) if data["no_pr_data"] else "   ** INCOMPLETE PR DATA **" if data["incomplete"] else ""))
@@ -1309,6 +1328,255 @@ def eta_claim(text):
     return None
 
 
+# ---------------------------------------------------------------- the review limit
+
+REVIEWS = os.path.join(HOME, ".local/share/bf-assist/reviews.json")  # one file for every folder, registered or not
+BATCHES, MINUTES, EXTRA_MINUTES = 3, 60, 30
+
+
+def review_setting(key, default):
+    v = last_json(registry()[0]).get(key, default)
+    return v if isinstance(v, type(default)) else default
+
+
+def load_reviews():
+    """The records, oldest first. A file that cannot be read raises: it is never taken for an empty one."""
+    if not os.path.exists(REVIEWS):
+        return []
+    with open(REVIEWS) as f:
+        return json.load(f)
+
+
+def repo_of(part):
+    return part["key"].rsplit("#", 1)[0]
+
+
+def review_recent(rec):
+    return NOW - when(rec["batches"][-1]["at"]) < dt.timedelta(days=1)
+
+
+def review_of(recs, part):
+    """The record that holds this PR, or that had a batch on its branch in the last day. Two PR numbers never match by branch."""
+    is_pr = re.search(r"#\d+$", part["key"])
+    ids = {part["key"], part.get("branch")}
+    return next((r for r in recs[::-1] if is_pr and any(p["key"] == part["key"] for p in r["parts"])), None) or \
+        next((r for r in recs[::-1] if review_recent(r) and any(p["key"] in ids or part["key"] == p.get("branch") for p in r["parts"])), None)
+
+
+def review_named(recs, change):
+    """The newest record with this name, in this folder's repository when it has one."""
+    named = [r for r in recs if r["change"] == change]
+    owner, name = slug_of(os.getcwd())
+    here = [r for r in named if owner and repo_of(r["parts"][0]) == ("%s/%s" % (owner, name)).lower()] or named
+    if len({repo_of(r["parts"][0]) for r in here}) > 1:
+        sys.exit("bf-assist: more than one repository has a change named \"%s\": run this inside the right one" % change)
+    return here[-1] if here else None
+
+
+def review_part(text):
+    """({"key", "branch"}, head commit or None) for #12, owner/repo#12, a PR URL or branch:name."""
+    owner, name = slug_of(os.getcwd())
+    repo = ("%s/%s" % (owner, name)).lower() if owner else run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]).strip()
+    if text.startswith("branch:") and repo and len(text) > 7:
+        b = text[7:]
+        sha = run(["git", "rev-parse", "--verify", "-q", "refs/heads/" + b]) or run(["git", "rev-parse", "--verify", "-q", "refs/remotes/origin/" + b])
+        return {"key": "%s#%s" % (repo, b)}, sha.strip() or None
+    m = re.fullmatch(r"#?(\d+)", text)
+    key = ("%s#%s" % (repo, m.group(1)) if repo else None) if m else ack_key("merge", text, os.getcwd())
+    if not key or not re.search(r"#\d+$", key):
+        sys.exit("bf-assist: name the PR or branch under review: #12, owner/repo#12, its URL, or branch:name from inside its repository")
+    slug, num = key.rsplit("#", 1)
+    pr = gh_json(["pr", "view", num, "--repo", slug, "--json", "headRefOid,headRefName"], {}, timeout=10)
+    return {"key": key, "branch": "%s#%s" % (slug, pr["headRefName"]) if pr.get("headRefName") else None}, pr.get("headRefOid")
+
+
+def review_until(rec):
+    """When the record's current time ends: the 60 minutes, the extra review's 30, or 30 from a batch the owner allowed."""
+    spans = [(when(rec["batches"][0]["at"]), MINUTES)]
+    if rec.get("extra"):
+        spans.append((when(rec["extra"]["at"]), EXTRA_MINUTES))
+    if rec["batches"][-1]["by"] == "yes":
+        spans.append((when(rec["batches"][-1]["at"]), EXTRA_MINUTES))
+    start, length = max(spans)  # the one that started last
+    return start + dt.timedelta(minutes=length)
+
+
+def at_limit(rec):
+    return NOW >= when(rec["batches"][0]["at"]) + dt.timedelta(minutes=MINUTES) or sum(b["by"] == "limit" for b in rec["batches"]) >= BATCHES
+
+
+def extra_open(rec):
+    return bool(rec.get("extra")) and NOW < when(rec["extra"]["at"]) + dt.timedelta(minutes=EXTRA_MINUTES) and \
+        not any(b["by"] == "extra" for b in rec["batches"]) and review_setting("review_extra", True)
+
+
+def review_used(rec):
+    return "%d batch(es), %d min since the first" % (len(rec["batches"]), mins(when(rec["batches"][0]["at"]), NOW))
+
+
+def review_stop(change, rec):
+    can = review_setting("review_extra", True) and not rec.get("extra")
+    return ("STOP: review time is up for %s (%s).\n  Gates pass: finish.\n  Fix-now findings open: %s.\n"
+            "  Same kind twice, or a repair caused it: one shared fix if it fits, else leave the part out and log the better fix with its size.\n"
+            "  A safety, security, privacy or lost-data hole never ships: bring the owner the fix and its size.\n"
+            "  Any other batch needs the owner's yes: --yes \"<the owner's words>\"." % (
+                change, review_used(rec), "ask %s for the one extra review" % review_setting("review_lead", "the lead") if can else "no extra review is left"))
+
+
+def kind_words(opts):
+    return " ".join(re.findall(r"\w+", opts.get("--last-kind", "").lower()))
+
+
+def review_batch(rec, change, sha, opts):
+    """Add one batch to the record, or join the open one. Returns (what happened, None) or (None, why it is refused)."""
+    batches, who = rec["batches"], opts.get("--reviewer", "").lower()
+    kind = kind_words(opts)
+    last = batches[-1] if batches else None
+    if last and sha and last["sha"] == sha and who and last["who"][0] and len(last["who"]) == 1 and who != last["who"][0] and NOW < review_until(rec):
+        last["who"].append(who)
+        return "%s joined batch %d" % (who, len(batches)), None
+    by = "limit"
+    if last:
+        kind = kind or last.get("kind")  # already given, once the results were in
+        if not kind:
+            return None, "say what kind of fix-now problem the last batch found: --last-kind \"<words>\", or none. Use the same words for the same kind. " \
+                         "So far: %s." % (", ".join(b["kind"] for b in batches if b.get("kind")) or "none given")
+        if at_limit(rec):
+            by = "yes" if opts.get("--yes") else "extra" if extra_open(rec) else None
+            if not by:
+                return None, review_stop(change, rec)
+        if kind != "none" and kind in [b.get("kind") for b in batches[:-1]] and not opts.get("--left-out") and not opts.get("--yes"):
+            if rec.get("shared_fix") or not opts.get("--shared-fix"):
+                return None, "STOP: \"%s\" came back, so stop patching it. %s leave the part out, log the better fix with its size, and pass --left-out \"<what>\"." % (
+                    kind, "The one shared fix is used:" if rec.get("shared_fix") else "Make one shared fix and pass --shared-fix \"<what>\", or")
+            rec["shared_fix"] = opts["--shared-fix"]
+        last["kind"] = kind
+    batches.append({"at": NOW.isoformat(), "sha": sha, "who": [who], "by": by, "left_out": opts.get("--left-out"), "yes": opts.get("--yes")})
+    return "batch %d%s" % (len(batches), {"limit": " of %d" % BATCHES, "extra": ", the extra review", "yes": ", on the owner's yes"}[by]), None
+
+
+def review(a):
+    """The review commands. Exit 2 is a refusal. If the record itself cannot be used, say so and let the work go on."""
+    opts, words, i = {}, [], 2
+    allowed = ("--reviewer", "--last-kind", "--shared-fix", "--left-out", "--yes") if a[1:2] == ["batch"] else ("--yes",)
+    while i < len(a):
+        if a[i].startswith("--"):
+            if a[i] not in allowed or i + 1 >= len(a) or not a[i + 1].strip() or a[i + 1].startswith(("--", "<")):
+                sys.exit("bf-assist: %s is not an option here, or its words are missing (`bf-assist help`)" % a[i])
+            opts[a[i]] = WITHHELD if looks_secret(a[i + 1]) else a[i + 1]
+            i += 1
+        else:
+            words.append(a[i])
+        i += 1
+    change = re.sub(r"[\W_]+", "-", words[0].lower()).strip("-") if words else ""
+    result = a[1:2] == ["batch"] and len(words) == 1 and list(opts) == ["--last-kind"] and kind_words(opts)  # no new batch, only what the last one found
+    if a[1:2] not in (["batch"], ["extra"]) or not change or len(words) + bool(result or (a[1] == "extra" and "--yes" in opts)) < 2 or (a[1] == "batch" and len(words) > 2):
+        sys.exit("bf-assist: review batch <change> <#pr or branch:name> [options], or review extra <change> \"<findings it repairs>\" (`bf-assist help`)")
+    try:
+        part, sha = review_part(words[1]) if a[1] == "batch" and not result else (None, None)
+        ensure_dir(os.path.dirname(REVIEWS))
+        with open(REVIEWS + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            recs = load_reviews()
+            rec = review_of(recs, part) if part else review_named(recs, change)
+            if part:
+                if rec and rec["change"] != change:
+                    why = "%s is already part of \"%s\". A new name does not start a new count: use that one." % (part["key"], rec["change"])
+                else:  # a new part joins a record of the same name only in its repository, and within a day of its last batch
+                    rec = rec or next((r for r in recs[::-1] if r["change"] == change and repo_of(r["parts"][0]) == repo_of(part) and review_recent(r)), None)
+                    if not rec:
+                        rec = {"change": change, "parts": [], "batches": []}
+                        recs.append(rec)
+                    said, why = review_batch(rec, change, sha, opts)
+                    rec["parts"] = [p for p in rec["parts"] if p["key"] != part["key"]] + [part]
+            elif not rec:
+                why = "no review record is named \"%s\"" % change
+            elif result:
+                rec["batches"][-1]["kind"], said, why = result, "what the last batch found (%s)" % result, None
+            elif "--yes" in opts:
+                why = None if rec.get("extra") else "%s has no extra review to say yes to" % change
+                if not why:
+                    rec["extra"]["yes"], said = opts["--yes"], "the owner's yes to merge after the extra review"
+            else:
+                why = "extra reviews are turned off in the registry" if not review_setting("review_extra", True) else \
+                      "%s already had its one extra review" % change if rec.get("extra") else \
+                      None if at_limit(rec) else "%s still has time and batches left (%s): use those first" % (change, review_used(rec))
+                if not why:
+                    findings = " ".join(words[1:])
+                    rec["extra"] = {"at": NOW.isoformat(), "for": WITHHELD if looks_secret(findings) else findings, "yes": None}
+                    said = "one extra review"
+            if why:  # nothing is written, so a refused part belongs to no record
+                sys.stderr.write("Refused by bf-assist: %s\n" % why)
+                return 2
+            write_atomic(REVIEWS, json.dumps(recs, indent=1))
+    except Exception as e:
+        sys.stderr.write("bf-assist: the review record could not be used (%s), so nothing was counted. Go on, and note this batch by hand: %s\n" % (type(e).__name__, REVIEWS))
+        return 0
+    until = owner_time(review_until(rec), {})
+    print("logged %s for %s. Its time ends %s." % (said, change, until))
+    if part and not sha:
+        print("The head commit could not be read, so a second reviewer cannot join this batch.")
+    if a[1] == "extra" and "--yes" not in opts:
+        print("For the ledger: %s | extra review granted | %s (%s) | one batch, ends %s | only to repair: %s" % (
+            owner_time(NOW, {}), change, ", ".join(p["key"] for p in rec["parts"]), until, rec["extra"]["for"]))
+    return 0
+
+
+def review_flags(slugs, prs):
+    """One line at most: the changes at their limit with an open PR here, or a branch reviewed in the last day, and a last batch not known to be clean."""
+    here = {k.lower(): "%s#%s" % (k.lower().rsplit("#", 1)[0], v["branch"]) for k, v in prs.items()}
+    try:
+        over = ["%s (%s)" % (r["change"], review_used(r)) for r in load_reviews()
+                if at_limit(r) and not extra_open(r) and r["batches"][-1].get("kind") != "none" and any(
+                    repo_of(p) in slugs and (p["key"] in here or p["key"] in here.values() or (not re.search(r"#\d+$", p["key"]) and review_recent(r)))
+                    for p in r["parts"])]
+    except Exception as e:
+        return ["the review record cannot be read (%s), so review batches are not being counted: %s" % (type(e).__name__, REVIEWS)]
+    return ["at the review limit: %s%s. For each: finish, one shared fix, or leave the part out" % (
+        ", ".join(over[:5]), ", and %d more" % (len(over) - 5) if len(over) > 5 else "")] if over else []
+
+
+def review_problem(repo, target, branch=None):
+    """What the review record says against merging this PR or branch, or None. A failure here never stops a merge."""
+    try:
+        if review_setting("review_gate", "warn") == "off" or not (repo and target):
+            return None
+        key = "%s#%s" % (repo, target)
+        rec = review_of(load_reviews(), {"key": key, "branch": "%s#%s" % (repo, branch) if branch else None})
+        if not rec:
+            return "%s has no review record. Count each review with `bf-assist review batch <change> <#pr>` before asking for it" % key
+        if any(b["by"] == "extra" for b in rec["batches"]) and not rec["extra"].get("yes"):
+            return "%s (%s) used the extra review, so it merges only on an owner yes that names it: `bf-assist review extra %s --yes \"<the owner's words>\"`" % (key, rec["change"], rec["change"])
+    except Exception as e:
+        sys.stderr.write("bf-assist: review record not checked (%s)\n" % type(e).__name__)
+    return None
+
+
+def outside_merge(inp):
+    """The review check for a merge in a folder no project names. It only warns: there is no ack here to get past a block."""
+    cmd, cwd, found = tool_command(inp), tool_cwd(inp), []
+    for words, _, _ in all_segments(cmd, cwd) if cmd else []:
+        argv = command_words(words)[1]
+        if argv[:1] == ["cd"] and len(argv) > 1:
+            there = os.path.normpath(os.path.join(cwd, os.path.expanduser(argv[1])))
+            cwd = there if os.path.isdir(there) else cwd
+        if merge_target(words):
+            found.append(review_problem(*merge_part(merge_target(words), cwd)))
+    if any(found):
+        hook_out("PreToolUse", "\n".join("[bf-assist] Review limit: %s." % f for f in found if f))
+    return 0
+
+
+def merge_part(merge, cwd):
+    """(repo, PR number or branch) of a merge as far as the command and its folder say; None for a part that is a variable."""
+    repo, target = merge
+    if not repo:
+        owner, name = slug_of(cwd)
+        repo = ("%s/%s" % (owner, name)).lower() if owner else None
+    target = target or run(["git", "-C", cwd, "branch", "--show-current"]).strip()
+    return repo, target if re.fullmatch(r"[\w./:-]+", target) else None
+
+
 # ---------------------------------------------------------------- hooks
 
 def hook_out(event, context):
@@ -1385,11 +1653,18 @@ def tool_cwd(inp):
     return expand(os.path.join(base, os.path.expanduser(own))) if own else base
 
 
+def tool_command(inp):
+    """The shell command of a tool call, or "". An argv list keeps its quoting."""
+    tin = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
+    raw = tin.get("command", tin.get("cmd"))
+    return shlex.join(str(x) for x in raw) if isinstance(raw, list) else raw if isinstance(raw, str) else ""
+
+
 def pre_tool(cfg, inp):
     state = cfg["state"]
     tin = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
     raw = tin.get("command", tin.get("cmd"))
-    cmd = shlex.join(str(x) for x in raw) if isinstance(raw, list) else raw if isinstance(raw, str) else ""  # argv keeps its quoting
+    cmd = tool_command(inp)
     tool = inp.get("tool_name") or ""
     cwd = tool_cwd(inp)
     if raw is not None:  # which shape each agent tool sends, by name and type only: never the content
@@ -1414,6 +1689,7 @@ def pre_tool(cfg, inp):
     fresh = age is not None and age < FRESH
     data = last_data(cfg)
     segs = shell_segments(cmd) if cmd else []
+    unreviewed = []  # what the review record says against each merge this command runs
     for words, script, script_args in all_segments(cmd, cwd) if cmd else []:
         argv = command_words(words)[1]
         if script is None and argv[:1] == ["cd"] and len(argv) > 1:  # a later `gh pr merge` runs where the command went
@@ -1448,6 +1724,7 @@ def pre_tool(cfg, inp):
                 owner, name = slug_of(cwd)
                 repo = ("%s/%s" % (owner, name)).lower() if owner else None
             if repo and data.get("repos") and repo not in data["repos"]:
+                unreviewed.append(review_problem(*merge_part((repo, target), cwd)))
                 continue  # not one of this project's repos: nothing here knows it
             prs = data.get("prs") or {}
             if target and not re.fullmatch(r"[\w./:-]+", target):  # "$2", "$(...)": the PR passed to a script, if any
@@ -1464,6 +1741,8 @@ def pre_tool(cfg, inp):
                                  "cannot be checked. Run `bf-assist status`, read the PR's line, then merge it with its number written out.\n")
                 return 2
             key = "%s#%s" % (repo, num or target) if repo else (num or target)
+            problem = review_problem(repo, num or target, (prs.get(key) or {}).get("branch"))
+            unreviewed.append(problem)
             if acked("merge", key):
                 continue
             how = "bf-assist ack merge '%s' 'why it is safe to merge now'\n(run the ack first, as its own command or earlier in the same one)" % key
@@ -1485,9 +1764,12 @@ def pre_tool(cfg, inp):
             if blockers:
                 sys.stderr.write("Blocked by bf-assist: %s still has: %s. Clear them. If the owner's rules allow merging anyway:\n  %s\n" % (where, "; ".join(blockers), how))
                 return 2
+            if problem and review_setting("review_gate", "warn") == "block":
+                sys.stderr.write("Blocked by bf-assist: %s. If the owner's rules allow merging anyway:\n  %s\n" % (problem, how))
+                return 2
 
     # a helper brief the hook can read: an Agent/Task prompt, or what a `codex exec` call carries
-    briefs = []
+    briefs, notes = [], ["[bf-assist] Review limit: %s." % p for p in unreviewed if p]
     if tool in ("Agent", "Task", "spawn_subagent"):
         briefs.append(" ".join(str(tin.get(k) or "") for k in ("description", "prompt")))
     for k, words in enumerate(segs):
@@ -1501,9 +1783,11 @@ def pre_tool(cfg, inp):
                                           ("how to tell it is done (the check to run)", r"done when|acceptance|verify|passes|check"),
                                           ("what to report back", r"report|reply with|return")) if not re.search(pat, text, re.I)]
         if missing:
-            hook_out("PreToolUse", "[bf-assist] This helper brief does not state: %s. Add them, and add the item to the plan with `owner: <helper>` "
-                                   "so it cannot be dropped at handoff." % "; ".join(missing))
+            notes.append("[bf-assist] This helper brief does not state: %s. Add them, and add the item to the plan with `owner: <helper>` "
+                         "so it cannot be dropped at handoff." % "; ".join(missing))
             break
+    if notes:
+        hook_out("PreToolUse", "\n".join(notes))
     return 0
 
 
@@ -1520,7 +1804,7 @@ def hook_main(name, event):
     # the project is the one the tool call runs in; a call sent somewhere unregistered still belongs to the session's project
     cfg = load_project(name, cwd=tool_cwd(inp)) or load_project(name, cwd=inp.get("cwd") if isinstance(inp.get("cwd"), str) else None)
     if cfg is None:
-        return 0  # hooks act only in folders the registry names
+        return outside_merge(inp) if event == "pre-tool" else 0  # all else acts only in folders the registry names
     return hook(cfg, event, inp)
 
 
@@ -1603,6 +1887,8 @@ def main():
                 tb = tb.tb_next
             sys.stderr.write("bf-assist: hook error ignored (%s%s)\n" % (type(e).__name__, (" at line %d" % line) if line else ""))
             return 0
+    if cmd == "review":
+        return review(a)
     reg_path, projects, problem = registry()
     if cmd == "fleet":
         for k in sorted(projects):
