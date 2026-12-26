@@ -59,7 +59,8 @@ if a[:2] == ["api", "graphql"]:
 if a[:2] == ["run", "list"]:
     out(d["runs"].get(opt("--repo"), []))
 if a[:2] == ["pr", "view"]:
-    out({"state": d["prs"].get("%s#%s" % (opt("--repo"), a[2]), "CLOSED")})
+    one = next((p for p in d["graphql"].get(opt("--repo"), []) if str(p["number"]) == a[2]), {})
+    out(dict({k: one[k] for k in ("headRefOid", "headRefName") if k in one}, state=d["prs"].get("%s#%s" % (opt("--repo"), a[2]), "CLOSED")))
 if a[:1] == ["api"]:
     m = re.match(r"repos/[^/]+/[^/]+/actions/runs/(\d+)/attempts/(\d+)/jobs$", a[1])
     if m:
@@ -312,6 +313,7 @@ class BfAssist(unittest.TestCase):
         return next((ln.strip() for ln in stderr.splitlines() if ln.strip().startswith('bf-assist ack ')), '')
 
     def setUp(self):
+        (self.home / '.local/share/bf-assist/reviews.json').unlink(missing_ok=True)
         self.clear('asks.jsonl', 'acks.log', 'asks-done.log', 'eta-log.md')
         self.set_age(60)
 
@@ -716,6 +718,237 @@ class BfAssist(unittest.TestCase):
         code, said = self.shell("bf-assist ack merge https://github.com/example-org/app/pull/12 'review threads answered in the PR; owner approved'")
         self.assertEqual(code, 0, said)
         self.assertEqual(self.pre('gh pr merge -R example-org/app 12 --squash')[0], 0)
+
+    # ------------------------------------------------------------ the review limit
+
+    def reviews(self, change=None, back=0, **settings):
+        """Start a test: no record, and only these registry settings. With a change: its record, moved back in time."""
+        path = self.home / '.local/share/bf-assist/reviews.json'
+        if change is None:
+            path.unlink(missing_ok=True)
+            reg = self.work / 'registry-review.json'
+            reg.write_text(json.dumps(dict(self.registry, **settings)))
+            return dict(self.E, BF_ASSIST_REGISTRY=str(reg))
+        recs = json.loads(path.read_text())
+        rec = [r for r in recs if r['change'] == change][-1]
+        for x in rec['batches'] + ([rec['extra']] if rec.get('extra') else []):
+            x['at'] = (dt.datetime.fromisoformat(x['at']) - dt.timedelta(minutes=back)).isoformat()
+        path.write_text(json.dumps(recs))
+        return rec
+
+    def batch(self, part, *more, change='export', env=None, cwd=None):
+        return self.call(['review', 'batch', change, part, *more], env=env, cwd=cwd or self.REPO)
+
+    def spend(self, env, part='#14'):
+        for kind in ((), ('--last-kind', 'wrong total'), ('--last-kind', 'missing label')):
+            code, _, err = self.batch(part, *kind, env=env)
+            self.assertEqual(code, 0, err)
+
+    def test_review_replay_of_a_change_split_into_parts(self):
+        env = self.reviews()
+        self.spend(env)
+        for n in range(9001, 9008):  # more PRs, as parts of the same change
+            code, _, err = self.batch('#%d' % n, '--last-kind', 'slow start', env=env)
+            self.assertEqual(code, 2)
+            self.assertIn('STOP: review time is up for export', err)
+        self.assertEqual([p['pr'] for p in self.reviews('export')['parts']], [14])  # refused parts are not kept
+        code, _, err = self.batch('#14', change='export-part-two', env=env)  # a new name for a counted part
+        self.assertEqual(code, 2)
+        self.assertIn('already part of "export"', err)
+        extra = ['review', 'extra', 'export', 'the total is wrong for an empty list']
+        code, out, err = self.call(extra, env=env)
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r'For the ledger: .* export \(example-org/app#14\) .* the total is wrong for an empty list')
+        self.assertEqual(self.batch('#9001', '--last-kind', 'slow start', env=env)[0], 0)
+        self.assertEqual(self.batch('#9002', '--last-kind', 'none', env=env)[0], 2)
+        code, _, err = self.call(extra, env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('already had its one extra review', err)
+        self.assertEqual(len(self.reviews('export')['batches']), 4)
+
+    def test_review_names_do_not_trap_unrelated_changes(self):
+        env = self.reviews()
+        self.batch('#14', change='settings', env=env)
+        self.batch('branch:main', change='tidy', env=env)
+        self.assertEqual(self.batch('#9001', change='settings', env=env)[0], 2)  # same repository, same day: one count
+        self.assertEqual(self.batch('branch:main', change='notes', env=env)[0], 2)
+        self.assertEqual(self.batch('#12', change='settings', env=env, cwd=self.WEB)[0], 0)  # another repository
+        self.assertEqual(len(self.reviews('settings')['batches']), 1)
+        self.assertEqual(self.call(['review', 'batch', 'settings', '--last-kind', 'none'], env=env)[0], 2)  # which of the two?
+        path = self.home / '.local/share/bf-assist/reviews.json'
+        path.write_text(json.dumps([r for r in json.loads(path.read_text()) if 'web' not in r['repo']]))
+        self.reviews('settings', back=24 * 60)
+        self.reviews('tidy', back=24 * 60)
+        self.assertEqual(self.batch('branch:main', change='notes', env=env)[0], 0)  # a branch alone is free after a day
+        self.assertEqual(self.batch('#9001', change='settings', env=env)[0], 0)  # and so is the name, for another PR
+        self.assertEqual(self.batch('#14', change='fresh', env=env)[0], 2)  # the counted PR itself stays counted
+        self.assertEqual(self.batch('#14', '--last-kind', 'none', change='settings', env=env)[0], 2)
+
+    def test_review_commands_leave_another_repository_alone(self):
+        env = self.reviews(review_gate='block')
+        self.spend(env)  # "export" in app only
+        path = self.home / '.local/share/bf-assist/reviews.json'
+        for args in (['batch', 'export', '--last-kind', 'none'], ['extra', 'export', 'wrong total']):
+            with self.subTest(args):
+                before = path.read_text()
+                code, _, err = self.call(['review', *args], env=env, cwd=self.WEB)
+                self.assertEqual(code, 2)
+                self.assertIn('no review record is named "export" in example-org/web', err)
+                self.assertEqual(path.read_text(), before)
+        self.assertEqual(self.call(['review', 'extra', 'export', 'wrong total'], env=env, cwd=self.REPO)[0], 0)
+        self.assertEqual(self.batch('#14', '--last-kind', 'none', env=env)[0], 0)
+        app = self.reviews('export')
+        yes = ['review', 'extra', 'export', '--yes', 'Yes, merge the export extra']
+        self.assertEqual(self.call(yes, env=env, cwd=self.WEB)[0], 2)
+        self.batch('#12', env=env, cwd=self.WEB)  # now web has an "export" too, and the commands there use that one
+        self.assertEqual(self.call(['review', 'batch', 'export', '--last-kind', 'none'], env=env, cwd=self.WEB)[0], 0)
+        self.assertEqual(self.call(yes, env=env, cwd=self.WEB)[0], 2)
+        self.assertEqual(json.loads(path.read_text())[0], app)
+        self.assertEqual(self.pre('gh pr merge 14 --squash', env=env)[0], 2)  # still waits for its own yes
+        self.assertIn('more than one', self.call(yes, env=env)[2])  # outside a repository
+        self.assertEqual(self.call(yes, env=env, cwd=self.REPO)[0], 0)
+        self.assertEqual(self.pre('gh pr merge 14 --squash', env=env)[0], 0)
+
+    def test_review_branch_named_like_a_number_is_not_that_pr(self):
+        env = self.reviews(review_gate='block')
+        self.assertEqual(self.batch('branch:14', change='numbers', env=env)[0], 0)
+        code, _, err = self.pre('gh pr merge 14 --squash', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('example-org/app#14 has no review record', err)
+        self.assertEqual(self.batch('#14', env=env)[0], 0)  # its own record, not part of "numbers"
+        self.assertEqual(self.batch('branch:14', change='export', env=env)[0], 2)
+        self.assertEqual([len(r['parts']) for r in json.loads((self.home / '.local/share/bf-assist/reviews.json').read_text())], [1, 1])
+        self.assertEqual(self.batch('branch:feat/clean', change='other', env=env)[0], 2)  # PR 14's own head branch, from GitHub
+
+    def test_review_deadline_and_owner_yes(self):
+        env = self.reviews()
+        self.assertEqual(self.batch('#14', env=env)[0], 0)
+        self.reviews('export', back=59)
+        self.assertEqual(self.batch('#14', '--last-kind', 'none', env=env)[0], 0)
+        self.reviews('export', back=2)
+        code, _, err = self.batch('#14', '--last-kind', 'none', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('61 min since the first', err)
+        said = "Yes, one more. But that's it!"
+        self.assertEqual(self.batch('#14', '--last-kind', 'none', '--yes', said, env=env)[0], 0)
+        self.assertEqual(self.reviews('export')['batches'][-1]['yes'], said)
+        self.assertEqual(self.batch('#14', '--last-kind', 'none', env=env)[0], 2)  # the yes was for one batch
+
+    def test_review_second_reviewer_joins_and_a_retry_does_not(self):
+        env = self.reviews()
+        count = lambda: len(self.reviews('export')['batches'])
+        self.batch('#14', '--reviewer', 'first', env=env)
+        code, out, _ = self.batch('#14', '--reviewer', 'second', env=env)
+        self.assertIn('joined batch 1', out)
+        self.assertEqual((code, count()), (0, 1))
+        for name in ('first', 'second', 'third'):  # a retry, or a third name, is another batch even on the same commit
+            self.assertEqual(self.batch('#14', '--reviewer', name, env=env)[0], 2)  # so it must name the last kind
+        self.assertEqual(self.batch('#14', '--reviewer', 'first', '--last-kind', 'none', env=env)[0], 0)
+        self.assertEqual(count(), 2)
+        self.batch('#16', '--reviewer', 'second', '--last-kind', 'none', env=env)  # another commit
+        self.assertEqual(count(), 3)
+        env = self.reviews()
+        self.batch('#14', env=env)  # no name was given, so nobody can show it is the other reviewer
+        self.assertEqual(self.batch('#14', '--reviewer', 'second', env=env)[0], 2)
+
+    def test_review_same_kind_twice(self):
+        env = self.reviews()
+        self.batch('#14', env=env)
+        code, _, err = self.batch('#14', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('--last-kind', err)
+        self.assertEqual(self.batch('#14', '--last-kind', 'Wrong total', env=env)[0], 0)
+        code, _, err = self.batch('#14', '--last-kind', 'wrong  total.', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('Make one shared fix', err)
+        self.assertEqual(self.batch('#14', '--last-kind', 'wrong total', '--shared-fix', 'one adder for every list', env=env)[0], 0)
+        self.assertEqual(self.call(['review', 'extra', 'export', 'the total again'], env=env)[0], 0)
+        code, _, err = self.batch('#14', '--last-kind', 'wrong total', '--shared-fix', 'another', env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('The one shared fix is used', err)
+        self.assertEqual(self.batch('#14', '--last-kind', 'wrong total', '--left-out', 'the totals row', env=env)[0], 0)
+        code, _, err = self.batch('#14', '--last-kind', 'none', '--left-out', 'the totals row', env=env)  # leaving out is not free
+        self.assertEqual(code, 2)
+        self.assertIn('no extra review is left', err)
+
+    def test_review_extra_limits(self):
+        env = self.reviews()
+        self.assertEqual(self.call(['review', 'extra', 'export', 'x'], env=env)[0], 2)  # no record
+        self.batch('#14', env=env)
+        code, _, err = self.call(['review', 'extra', 'export', 'wrong total'], env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('still has time', err)
+        self.reviews('export', back=61)
+        self.assertEqual(self.call(['review', 'extra', 'export', 'wrong total'], env=env)[0], 0)
+        self.reviews('export', back=31)
+        self.assertEqual(self.batch('#14', '--last-kind', 'wrong total', env=env)[0], 2)  # its 30 minutes ran out
+        env = self.reviews(review_extra=False, review_lead='Rowan')
+        self.spend(env)
+        self.assertIn('turned off', self.call(['review', 'extra', 'export', 'wrong total'], env=env)[2])
+        env = self.reviews(review_lead='Rowan')
+        self.spend(env)
+        self.assertIn('ask Rowan', self.batch('#14', '--last-kind', 'none', env=env)[2])
+
+    def test_review_outside_a_project_and_when_the_record_breaks(self):
+        env = self.reviews()
+        outside = str(self.home / 'dev/outside')
+        merge = 'gh pr merge -R example-org/app 14 --squash'
+        code, out, _ = self.pre(merge, cwd=outside, env=env)
+        self.assertEqual(code, 0)
+        self.assertIn('no review record', out)
+        self.assertEqual(self.batch('example-org/app#14', env=env, cwd=outside)[0], 0)
+        self.assertEqual(self.pre(merge, cwd=outside, env=env)[:2], (0, ''))
+        self.assertEqual(self.batch('#14', env=env, cwd=outside)[0], 1)  # which repository?
+        path = self.home / '.local/share/bf-assist/reviews.json'
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        path.write_text('{"export": ')
+        code, _, err = self.batch('#14', env=env)
+        self.assertEqual(code, 0)
+        self.assertIn('nothing was counted', err)
+        self.assertEqual(path.read_text(), '{"export": ')
+        self.assertEqual(self.pre('gh pr merge 14 --squash', env=env)[0], 0)
+        self.assertEqual(self.pre('gh pr merge 12 --squash', env=env)[0], 2)  # the other gates still hold
+
+    def test_review_gate_at_merge(self):
+        merge = 'gh pr merge 14 --squash'
+        for gate, code in (('warn', 0), ('block', 2), ('off', 0), ('bogus', 0)):
+            with self.subTest(gate):
+                env = self.reviews(review_gate=gate)
+                got, out, err = self.pre(merge, env=env)
+                self.assertEqual(got, code)
+                self.assertEqual('no review record' in out + err, gate != 'off')
+        env = self.reviews(review_gate='block')
+        self.batch('branch:feat/clean', env=env)  # counted by branch, merged by number
+        self.assertEqual(self.pre(merge, env=env)[:2], (0, ''))
+        self.reviews('export', back=20)
+        self.batch('#14', '--last-kind', 'none', env=env)  # clean, 20 minutes in
+        self.reviews('export', back=24 * 60)
+        self.assertEqual(self.pre(merge, env=env)[:2], (0, ''))  # merged the next day
+        self.call(['review', 'extra', 'export', 'wrong total'], env=env)
+        self.assertEqual(self.batch('#14', '--last-kind', 'wrong total', env=env)[0], 0)
+        code, _, err = self.pre(merge, env=env)
+        self.assertEqual(code, 2)
+        self.assertIn('used the extra review', err)
+        self.assertEqual(self.call(['review', 'extra', 'export', '--yes', 'Yes, merge the export extra'], env=env)[0], 0)
+        self.assertEqual(self.pre(merge, env=env)[:2], (0, ''))
+
+    def test_review_time_line_comes_first(self):
+        self.reviews()
+        _, env = self.other_state_env('time')
+        flags = lambda: self.call(['status', '--flags'], env=env, cwd=self.REPO)[1].splitlines()
+        self.batch('#14', env=env)
+        self.assertFalse([ln for ln in flags() if '! TIME' in ln])
+        self.reviews('export', back=61)
+        self.batch('#16', change='import', env=env)
+        self.reviews('import', back=61)
+        lines = flags()
+        self.assertRegex(lines[2], r'! TIME +at the review limit: export \(.*, import \(')
+        self.assertEqual(sum('! TIME' in ln for ln in lines), 1)
+        for change in ('export', 'import'):
+            self.assertIn('! TIME', flags()[2])
+            code, _, err = self.call(['review', 'batch', change, '--last-kind', 'none'], env=env, cwd=self.REPO)  # its last batch was clean
+            self.assertEqual(code, 0, err)
+        self.assertFalse([ln for ln in flags() if '! TIME' in ln])
 
     # ------------------------------------------------------------ gh missing or signed out
 

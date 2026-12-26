@@ -72,8 +72,14 @@ Use `--max-rounds` as the submitted-batch limit and `--max-review-minutes` as th
 limit, defaulting to **3 batches and 60 minutes**. Stop when either active limit is reached.
 Apply any supplied lower limit; a higher limit requires the explicit owner grant described above.
 A batch sends one frozen candidate to all required reviewers under the same scope and blocking
-criteria, with one request per required reviewer. Reserve its number
-before the first submission and record all requests in it. Start the clock at that first
+criteria, with one request per required reviewer. Before the first submission, run
+`bf-assist review batch <change> <#pr or branch:name> --reviewer <name>`: it gives the batch number
+and keeps the only count. The other required reviewer joins with its own `--reviewer` name on the
+same commit. Use one `<change>` name for every part, branch, and PR of the change. From batch 2 on,
+`--last-kind` names the kind of fix-now problem the last batch found, or `none`. Use the same words
+for the same kind. When a batch's results are in, record them with
+`bf-assist review batch <change> --last-kind "<kind or none>"`. When the tool refuses, do what it says. If it is missing or fails, keep the count
+in the ledger and go on. Record all requests in the batch. Start the clock at that first
 submission. A failed or unavailable submission still consumes the batch once attempted;
 preparation before dispatch does not.
 
@@ -101,7 +107,12 @@ unfinished work that cannot be cancelled as pending. A cancelled check supplies 
 evidence. Never cancel a running operation unsafely or convert pending evidence into a verdict.
 Reporting and an already-authorized merge with all gates satisfied remain allowed.
 
-At either limit, use step 8's disposition. An owner extension must name the issue, allowed work,
+At either limit, use step 8's disposition. If fix-now findings remain open, the lead named in the
+`bf-assist` registry may grant one extra review with `bf-assist review extra <change> "<findings>"`:
+one batch, 30 minutes, once per change, only to repair those findings. It counts as the owner's
+explicit grant. Do not grant it to yourself. Work that used it merges only on an owner yes that
+names it, recorded with `bf-assist review extra <change> --yes "<the owner's words>"`.
+Any other owner extension must name the issue, allowed work,
 additional batches and minutes, and success check. Record the explicit grant and its named scope.
 Immediately before resuming the approved work, record an activation timestamp and a new deadline
 of activation plus the granted minutes, unless the owner specified an earlier absolute deadline.
@@ -233,13 +244,19 @@ or earlier when any of these occurs:
 - Cumulative fixes push the diff past 2× the frozen baseline (files or non-test LOC) without an
   explicit owner scope expansion.
 
-Use existing evidence to select an outcome. If all required gates pass and only non-blocking
-follow-ups remain, complete the already-authorized merge without asking for more work. Otherwise
-classify each outstanding item as a confirmed defect, missing required evidence, or owner
-decision. Report follow-ups separately. Never merge with an unresolved blocker or unmet gate.
+Use existing evidence to end in one of three ways:
+1. **Finish.** All required gates pass and only non-blocking follow-ups remain. Complete the
+   already-authorized merge without asking for more work.
+2. **One shared fix.** The same kind of problem came back, or a repair caused it. Make one fix for
+   the shared cause if it fits the time left, extra review included. Record it with `--shared-fix`.
+3. **Leave the part out.** The shared fix failed or time ran out. Remove the part, log the better
+   fix with its size, and record it with `--left-out`. The removal still needs its required review,
+   from a batch that is left or the extra review. With neither, it needs the owner's yes (`--yes`).
 
-Recommend the smallest next step: defer the non-blocker, repair a named defect, obtain specific
-missing evidence, or narrow the change. For any proposed extension, give the failing case and
+Ask the owner first only when leaving the part out keeps an everyday fault live, moves a date they
+were given, or drops something they asked for. A safety, security, privacy, or lost-data hole never
+ships: fix it in time, or bring the owner the fix and its size. Report follow-ups separately. Never
+merge with an unresolved blocker or unmet gate. For any proposed extension, give the failing case and
 supporting evidence, whether this change caused it, consequences of deferral, exact allowed work,
 success check, and additional batches and minutes. Say whether you recommend approving or
 deferring it. Do not ask vaguely to "continue" or treat the limit itself as a reason for more work.

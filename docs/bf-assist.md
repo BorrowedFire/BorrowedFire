@@ -3,9 +3,9 @@
 `tools/bf-assist` keeps a coding agent on its project's plan. It works the same way in Claude Code,
 Codex and Grok. It is one Python 3 file with no dependencies beyond `git` and `gh`. It reads GitHub, Git
 and the project's plan file. It writes only to the project's assist folder. It never pushes,
-merges, reruns CI or stops a process.
+merges, reruns CI or stops a process. The review record is the one file it keeps elsewhere.
 
-It does five things:
+It does six things:
 
 - **Status.** `bf-assist status` lists what needs attention across the project's repositories:
   failed CI runs and their cause, conflicts, unresolved review threads, idle PRs, open PRs that
@@ -23,6 +23,9 @@ It does five things:
 - **Records.** The prompt hook saves each owner request, and `bf-assist ask list` shows them. A
   prompt that looks like it holds a secret is not saved. The stop hook blocks a reply that
   promises a completion time until the agent logs it with `bf-assist eta add`.
+- **Review limit.** `bf-assist review batch` counts the review batches of a change across its PRs
+  and branches. It refuses a fourth batch, or any batch 60 minutes after the first. See
+  [Review limit](#review-limit).
 - **Handoff.** `bf-assist handoff` writes a handoff file for a fresh session.
 
 The rules for when agents use it are in the private brain at `config/agent-rules/assist.md`.
@@ -38,7 +41,7 @@ ln -sf ~/.local/share/borrowedfire/source/tools/bf-assist ~/.local/bin/bf-assist
 ```
 
 Then write the registry and add the hooks below. Outside the folders the registry names, the
-hooks do nothing.
+hooks do nothing, except that a `gh pr merge` gets the review warning.
 
 ## Registry
 
@@ -94,6 +97,14 @@ A folder belongs to the project with the longest `match` path that contains it. 
 | `compactions_per_day` | `3` | Compactions of one session in 24 hours before status suggests a handoff. |
 | `nudge_minutes` | `30` | Minutes between briefs in one session. |
 
+Three settings go beside `projects`, at the top level, and cover every folder:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `review_lead` | `the lead` | Who may grant the one extra review. The tool names this person or agent but does not check who runs the command. |
+| `review_extra` | `true` | `false` turns extra reviews off. |
+| `review_gate` | `warn` | What the merge gate does about a review problem: `off`, `warn` or `block`. Outside a registered project it only warns. |
+
 `BF_SECRET_GUARD` names the secret guard module whose patterns decide whether a prompt is saved.
 The default is the guard that `install.sh` installs. Without it, the tool uses its own copy of
 those patterns.
@@ -106,6 +117,37 @@ how it was finished (`done: how it was checked`). Items under `## Deferred` are 
 [the plan template](templates/plan.md). Give each helper a brief in the
 [helper brief template](templates/helper-brief.md) format. The pre-tool hook warns when a helper
 brief does not name its plan item, its done check and what to report.
+
+## Review limit
+
+Run `bf-assist review batch <change> <#pr or branch:name>` before asking for a review. The first
+call starts the 60 minutes. Give every PR and branch of a change the same change name. The commands
+work in any folder.
+
+| Option | Use |
+|---|---|
+| `--reviewer NAME` | Who reviews. A second reviewer joins the open batch with its own name on the same commit. The same name again is a retry, which is a new batch. |
+| `--last-kind WORDS` | Needed from batch 2 on: the kind of fix-now problem the last batch found, or `none`. |
+| `--shared-fix WHAT` | Once per change: the one fix for a kind that came back. |
+| `--left-out WHAT` | The part removed instead. Its review still uses a batch. |
+| `--yes WORDS` | Allows one batch past the limit. The owner's words are kept as given. |
+
+At the limit, the lead may run `bf-assist review extra <change> <findings it repairs>` once per
+change. It gives one batch and 30 minutes, and prints a line for the ledger. After that batch,
+`bf-assist review extra <change> --yes WORDS` records the owner's yes to merge.
+
+When a batch's results are in, run `bf-assist review batch <change> --last-kind WORDS` with no PR.
+It records what the batch found and starts nothing.
+
+A record belongs to one repository. The commands that name only a change use the record of the
+repository they run in, and refuse if it has none. Outside a repository, they refuse if more than
+one record has that name. A PR and a branch are separate parts, tied only by the head branch GitHub
+gives for the PR. A new part joins a change of the same name within a day of its last batch. After that, the name and the branch are free again. A PR stays with its change.
+
+Status puts one `TIME` line first. It names the open changes at their limit, except those whose
+last batch found nothing. The merge gate looks for a missing record and for a used extra without the
+owner's yes. A refusal exits 2 and records nothing. If the record cannot be read or
+written, the command says so and exits 0, so work goes on.
 
 ## Hooks
 
@@ -176,6 +218,10 @@ bf-assist eta add <due-UTC> <scope...>
 bf-assist ask list | ask done <n> <how>
 bf-assist ack rerun <run-id> <cause and what changed>
 bf-assist ack merge <pr> <why it is safe>
+bf-assist review batch <change> <#pr or branch:name> [options]
+bf-assist review batch <change> --last-kind <what the last batch found>
+bf-assist review extra <change> <findings it repairs>
+bf-assist review extra <change> --yes <the owner's words>
 bf-assist handoff
 bf-assist fleet
 bf-assist memory-lint [DIR]
@@ -188,7 +234,8 @@ minutes. The merge gate trusts a status for 10 minutes.
 
 The assist folder is mode 700 and its files are mode 600. The tool writes each cache file whole,
 through a temporary file and a rename, so parallel runs never leave a torn file. Briefs and flags
-show owner requests by number only; the text stays in `asks.jsonl`.
+show owner requests by number only; the text stays in `asks.jsonl`. The review record is
+`~/.local/share/bf-assist/reviews.json`, one file for every folder.
 
 ## Test
 
